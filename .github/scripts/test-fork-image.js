@@ -53,9 +53,9 @@ async function api(method, url, body, headers) {
 }
 
 function stop() {
-  try {
-    execFileSync('docker', ['rm', '-f', '-t', '10', CONTAINER], { stdio: 'ignore' })
-  } catch {}
+  if (!docker('ps', '-aq', '--filter', `name=^${CONTAINER}$`).trim()) return
+  docker('stop', CONTAINER)
+  docker('rm', CONTAINER)
 }
 
 async function start(image) {
