@@ -80,7 +80,8 @@ class OrganizeManager {
 
     if (!plan.errors.length) {
       plan.errors.push(...this.checkOtherItems(libraryItem.id, itemPath, plan.newPath, pathIndex || (await this.getPathIndex())))
-      plan.errors.push(...(await this.checkDestination(itemPath, folderPath, plan)))
+      // The other book is the reason when its folder is already there. This is checked again when that book has moved.
+      if (!plan.errors.some((error) => error.blockedBy)) plan.errors.push(...(await this.checkDestination(itemPath, folderPath, plan)))
     }
     if (plan.errors.length) {
       Logger.debug(`[OrganizeManager] "${libraryItem.media.title}" can't be organized: ${plan.errors.map((error) => error.message).join('. ')}`)
@@ -132,7 +133,7 @@ class OrganizeManager {
    */
   async getPathIndex() {
     // The afterFind hook of LibraryItem can't handle raw rows, and isn't needed here
-    return new OrganizePathIndex(await Database.libraryItemModel.findAll({ attributes: ['id', 'path'], raw: true, hooks: false }))
+    return new OrganizePathIndex(await Database.libraryItemModel.findAll({ attributes: ['id', 'path', 'title'], raw: true, hooks: false }))
   }
 
   /**
@@ -145,10 +146,17 @@ class OrganizeManager {
    */
   checkOtherItems(libraryItemId, itemPath, newPath, pathIndex) {
     const errors = []
-    const inTheWay = pathIndex.findOverlap(newPath, libraryItemId)
-    if (inTheWay) errors.push({ code: ORGANIZE_ERROR_CODE.destinationConflict, message: `The new location is used by another book: "${inTheWay.path}"` })
-    const inside = pathIndex.findBelow(itemPath, libraryItemId)
-    if (inside && inside !== inTheWay) errors.push({ code: ORGANIZE_ERROR_CODE.sourceConflict, message: `The book's folder contains another book: "${inside.path}"` })
+    const inTheWay = pathIndex.findOverlaps(newPath, libraryItemId)
+    if (inTheWay.length) {
+      const [{ path, title }] = inTheWay
+      errors.push({
+        code: ORGANIZE_ERROR_CODE.destinationConflict,
+        message: `"${path}" is the folder of another book, "${title}". Two books can't share a folder, or be inside each other's folder`,
+        blockedBy: inTheWay.map((item) => item.id)
+      })
+    }
+    const inside = pathIndex.findBelow(itemPath, libraryItemId).find((item) => !inTheWay.includes(item))
+    if (inside) errors.push({ code: ORGANIZE_ERROR_CODE.sourceConflict, message: `The book's folder contains another book: "${inside.path}"` })
     return errors
   }
 

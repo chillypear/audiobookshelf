@@ -339,6 +339,23 @@ describe('OrganizeController', () => {
       expect((await Database.libraryItemModel.findByPk(first.id)).path).to.include(booksDir)
     })
 
+    it('moves a series whose first book is directly in the series folder', async () => {
+      const root = `${booksDir}/Matt/Carl`
+      const second = await addBook({ path: `${booksDir}/Carl 2`, files: ['b.m4b'], title: 'Doomsday', authors: ['Matt'], series: [['Carl', '2']] })
+      const first = await addBook({ path: root, files: ['a.m4b', 'cover.jpg'], title: 'Carl', authors: ['Matt'], series: [['Carl', '1']] })
+      const { body } = await previewAll()
+      const byId = Object.fromEntries(body.books.map((book) => [book.libraryItemId, book]))
+      expect(byId[first.id].errors).to.deep.equal([])
+      expect(byId[second.id].errors.map((error) => error.blockedBy)).to.deep.equal([[first.id]])
+
+      // The first book makes room for the second
+      await organizeAll([first, second].map(({ id }) => ({ libraryItemId: id, newPath: byId[id].newPath })))
+      expect((await status()).problems).to.deep.equal([])
+      expect(fs.readdirSync(root).sort()).to.deep.equal(['1 - Carl', '2 - Doomsday'])
+      expect(fs.readdirSync(`${root}/1 - Carl`).sort()).to.deep.equal(['Carl.m4b', 'cover.jpg'])
+      expect((await Database.libraryItemModel.findByPk(first.id)).path).to.equal(`${root}/1 - Carl`)
+    })
+
     it('waits for a scan, and can be canceled', async () => {
       await addBook()
       const books = toBooks(await previewAll())

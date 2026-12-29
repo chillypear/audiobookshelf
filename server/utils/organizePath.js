@@ -39,7 +39,7 @@ const WINDOWS_RESERVED_PATTERN = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i
  *
  * @typedef {Record<string, string>} OrganizeFields
  *
- * @typedef {{ code: string, message: string }} OrganizeError
+ * @typedef {{ code: string, message: string, blockedBy?: string[] }} OrganizeError blockedBy has the ids of the library items at the new location
  *
  * @typedef {{ from: string, to: string }} OrganizeMove absolute POSIX paths
  *

@@ -2,20 +2,22 @@ const Path = require('path')
 const { filePathToPOSIX } = require('./fileUtils')
 const { pathKey } = require('./organizePath')
 
+/** @typedef {{ id: string, path: string, title: string, key: string }} OrganizePathEntry */
+
 /**
  * Finds the library items at, above or below a path. A library can have thousands of items, and planning all of
  * them would be slow if every plan was compared with every item.
  */
 class OrganizePathIndex {
   /**
-   * @param {{ id: string, path: string }[]} items
+   * @param {{ id: string, path: string, title: string }[]} items
    */
   constructor(items) {
-    /** @type {{ id: string, path: string, key: string }[]} sorted by key */
+    /** @type {OrganizePathEntry[]} sorted by key */
     this.entries = items
       .filter((item) => item.path)
       // Compared as keys so that names with different case or accents encoding also match
-      .map((item) => ({ id: item.id, path: item.path, key: pathKey(filePathToPOSIX(item.path)) }))
+      .map((item) => ({ id: item.id, path: item.path, title: item.title, key: pathKey(filePathToPOSIX(item.path)) }))
       .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
   }
 
@@ -32,40 +34,32 @@ class OrganizePathIndex {
   }
 
   /**
-   * @param {string} key
-   * @param {string} exceptId
-   */
-  findAt(key, exceptId) {
-    for (let i = this.indexOf(key); this.entries[i]?.key === key; i++) {
-      if (this.entries[i].id !== exceptId) return this.entries[i]
-    }
-    return null
-  }
-
-  /**
    * @param {string} path
    * @param {string} exceptId
-   * @returns {{ id: string, path: string } | null} an item inside this path
+   * @returns {OrganizePathEntry[]} the items inside this path
    */
   findBelow(path, exceptId) {
     const prefix = `${pathKey(path)}/`
+    const found = []
     for (let i = this.indexOf(prefix); this.entries[i]?.key.startsWith(prefix); i++) {
-      if (this.entries[i].id !== exceptId) return this.entries[i]
+      if (this.entries[i].id !== exceptId) found.push(this.entries[i])
     }
-    return null
+    return found
   }
 
   /**
    * @param {string} path
    * @param {string} exceptId
-   * @returns {{ id: string, path: string } | null} an item that is this path, or a parent of it, or inside it
+   * @returns {OrganizePathEntry[]} the items that are this path, or a parent of it, or inside it
    */
-  findOverlap(path, exceptId) {
+  findOverlaps(path, exceptId) {
+    const found = []
     for (let key = pathKey(path); key !== Path.posix.dirname(key); key = Path.posix.dirname(key)) {
-      const entry = this.findAt(key, exceptId)
-      if (entry) return entry
+      for (let i = this.indexOf(key); this.entries[i]?.key === key; i++) {
+        if (this.entries[i].id !== exceptId) found.push(this.entries[i])
+      }
     }
-    return this.findBelow(path, exceptId)
+    return [...found, ...this.findBelow(path, exceptId)]
   }
 }
 module.exports = OrganizePathIndex
