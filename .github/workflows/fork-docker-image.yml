@@ -31,7 +31,7 @@ concurrency:
 # The web client that is built into the image. A commit, so that an image can always be rebuilt from the same source.
 env:
   CLIENT_REPOSITORY: chillypear/audiobookshelf-client-react
-  CLIENT_COMMIT: 5e27a35c4c9332a57e460303dc757dcee6213a0b
+  CLIENT_COMMIT: ba52762744758a266156a19e61e7d459dc9fb707
 
 jobs:
   image:
@@ -72,7 +72,7 @@ jobs:
         working-directory: client-src
         run: |
           pnpm check
-          pnpm test:spec "cypress/tests/components/widgets/audiobook-tools/*.cy.tsx"
+          pnpm test:spec "cypress/tests/components/widgets/audiobook-tools/*.cy.tsx,cypress/tests/components/app/OrganizeSettings.cy.tsx"
 
       # Does what the fetch-client stage of the Dockerfile does with a downloaded release, including the base path.
       # The result takes the place of that stage, so the Dockerfile stays as it is upstream.
