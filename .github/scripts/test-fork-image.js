@@ -193,6 +193,9 @@ async function main() {
   }
   assert.equal(await scan(library.id), '0 Added | 0 Updated | 0 Missing')
 
+  // The official image must not mind that this setting is in its database
+  assert.deepEqual((await api('PATCH', '/api/tools/organize/settings', { template: '{author}/{title}' })).examples, ['Callie Hart/Quicksilver', 'Jane Doe/Alone'])
+
   console.log('Back to the official image')
   await start(officialImage)
   assert.equal(await scan(library.id), '0 Added | 0 Updated | 0 Missing')

@@ -95,8 +95,8 @@ describe('OrganizeController', () => {
     })
   }
 
-  async function post(path, body) {
-    const response = await globalThis.fetch(`http://127.0.0.1:${server.address().port}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  async function post(path, body, method = 'POST') {
+    const response = await globalThis.fetch(`http://127.0.0.1:${server.address().port}${path}`, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
     const text = await response.text()
     return { status: response.status, text, body: response.headers.get('content-type')?.includes('json') ? JSON.parse(text) : null }
   }
@@ -201,6 +201,53 @@ describe('OrganizeController', () => {
     expect((await preview(item.id, { libraryFolderId: booksFolder.id, template: '{title}' })).body.newRelPath).to.equal('Quicksilver')
     expect(errorCodes(await preview(item.id, { libraryFolderId: booksFolder.id, template: '../{title}' }))).to.deep.equal([ORGANIZE_ERROR_CODE.invalidTemplate])
     expect((await preview(item.id, { libraryFolderId: booksFolder.id, template: 5 })).status).to.equal(400)
+  })
+
+  describe('settings', () => {
+    const url = '/tools/organize/settings'
+    const getSettings = (query = '') => post(url + query, undefined, 'GET')
+    const save = (template) => post(url, { template }, 'PATCH')
+
+    it('starts with the default template', async () => {
+      const { body } = await getSettings()
+      expect(body.template).to.equal('{author}/{series}/{series_number - }{title}')
+      expect(body.examples).to.deep.equal(['Callie Hart/Fae & Alchemy/1 - Quicksilver', 'Jane Doe/Alone'])
+    })
+
+    it('shows examples of another template without saving it', async () => {
+      const { body } = await getSettings(`?template=${encodeURIComponent('{nope}/{title}')}`)
+      expect(body.error).to.be.a('string')
+      const { body: valid } = await getSettings(`?template=${encodeURIComponent('{author}/{series}/{#series_number - }{title}')}`)
+      expect(valid.examples[0]).to.equal('Callie Hart/Fae & Alchemy/#1 - Quicksilver')
+      expect(valid.template).to.equal('{author}/{series}/{series_number - }{title}')
+    })
+
+    it('uses the saved template for every book, and a template in the request before it', async () => {
+      const item = await addBook()
+      expect((await save('{author}/{title}')).status).to.equal(200)
+      expect((await getSettings()).body.template).to.equal('{author}/{title}')
+      expect((await preview(item.id)).body.newRelPath).to.equal('Callie Hart/Quicksilver')
+      expect((await preview(item.id, { libraryFolderId: booksFolder.id, template: '{title}' })).body.newRelPath).to.equal('Quicksilver')
+      expect((await organize(item.id)).body.newRelPath).to.equal('Callie Hart/Quicksilver')
+    })
+
+    it('refuses a bad template and keeps the old one', async () => {
+      await save('{author}/{title}')
+      for (const template of ['', '../{title}', '{author}', '{nope}/{title}', 5, null]) expect((await save(template)).status).to.equal(400)
+      expect((await getSettings()).body.template).to.equal('{author}/{title}')
+    })
+
+    it('stays out of the settings that apps and the official server read', async () => {
+      await save('{title}')
+      const { serverSettings, emailSettings, notificationSettings } = await Database.models.setting.getOldSettings()
+      expect(JSON.stringify([serverSettings, emailSettings, notificationSettings])).to.not.include('{title}')
+    })
+
+    it('requires an admin', async () => {
+      user.isAdminOrUp = false
+      expect((await getSettings()).status).to.equal(403)
+      expect((await save('{title}')).status).to.equal(403)
+    })
   })
 
   describe('request checks', () => {

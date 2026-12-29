@@ -309,6 +309,8 @@ class ApiRouter {
     this.router.delete('/tools/item/:id/encode-m4b', ToolsController.middleware.bind(this), ToolsController.cancelM4bEncode.bind(this))
     this.router.post('/tools/item/:id/embed-metadata', ToolsController.middleware.bind(this), ToolsController.embedAudioFileMetadata.bind(this))
     this.router.post('/tools/batch/embed-metadata', ToolsController.middleware.bind(this), ToolsController.batchEmbedMetadata.bind(this))
+    this.router.get('/tools/organize/settings', ToolsController.middleware.bind(this), OrganizeController.getSettings.bind(this))
+    this.router.patch('/tools/organize/settings', ToolsController.middleware.bind(this), OrganizeController.updateSettings.bind(this))
     this.router.post('/tools/item/:id/organize/preview', ToolsController.middleware.bind(this), OrganizeController.preview.bind(this))
     this.router.post('/tools/item/:id/organize', ToolsController.middleware.bind(this), OrganizeController.organize.bind(this))
 
