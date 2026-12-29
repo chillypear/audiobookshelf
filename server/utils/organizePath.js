@@ -17,7 +17,9 @@ const ORGANIZE_ERROR_CODE = {
   unusableFolderName: 'ORGANIZE_UNUSABLE_FOLDER_NAME',
   invalidPath: 'ORGANIZE_INVALID_PATH',
   notScannable: 'ORGANIZE_NOT_SCANNABLE',
-  destinationConflict: 'ORGANIZE_DESTINATION_CONFLICT'
+  destinationConflict: 'ORGANIZE_DESTINATION_CONFLICT',
+  sourceConflict: 'ORGANIZE_SOURCE_CONFLICT',
+  folderUnavailable: 'ORGANIZE_FOLDER_UNAVAILABLE'
 }
 
 // Linux limits a name to 255 UTF-8 bytes. Windows and macOS allow at least that much.
@@ -43,7 +45,7 @@ const WINDOWS_RESERVED_PATTERN = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i
  * @property {string | null} newPath null when the path could not be worked out
  * @property {string | null} newRelPath relative to the library folder
  * @property {boolean} isOrganized every file is already where it belongs
- * @property {OrganizeMove[]} moves only files whose path changes. Empty when there are errors
+ * @property {OrganizeMove[]} moves only files whose path changes. Empty when the plan itself has errors
  * @property {string[]} warnings
  * @property {OrganizeError[]} errors the book must not be organized when this is not empty
  */
@@ -346,4 +348,4 @@ function planOrganize({ book, itemPath, isFile, filePaths, folderPath, template 
   return plan
 }
 
-module.exports = { DEFAULT_TEMPLATE, TEMPLATE_FIELDS, ORGANIZE_ERROR_CODE, OrganizePlanError, parseTemplate, getOrganizeFields, renderTemplate, planOrganize }
+module.exports = { DEFAULT_TEMPLATE, TEMPLATE_FIELDS, ORGANIZE_ERROR_CODE, OrganizePlanError, parseTemplate, getOrganizeFields, renderTemplate, planOrganize, pathKey }
