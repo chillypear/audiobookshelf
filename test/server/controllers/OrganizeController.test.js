@@ -12,6 +12,16 @@ const ApiCacheManager = require('../../../server/managers/ApiCacheManager')
 const Auth = require('../../../server/Auth')
 const Logger = require('../../../server/Logger')
 const { ORGANIZE_ERROR_CODE } = require('../../../server/utils/organizePath')
+const { OrganizeFiles } = require('../../../server/utils/organizeFiles')
+const { buildLibraryFile } = require('../../../server/utils/scandir')
+const { getFileTimestampsWithIno } = require('../../../server/utils/fileUtils')
+const fsExtra = require('../../../server/libs/fsExtra')
+const LibraryScan = require('../../../server/scanner/LibraryScan')
+const LibraryScanner = require('../../../server/scanner/LibraryScanner')
+const OrganizeManager = require('../../../server/managers/OrganizeManager')
+const ShareManager = require('../../../server/managers/ShareManager')
+const SocketAuthority = require('../../../server/SocketAuthority')
+const Watcher = require('../../../server/Watcher')
 
 describe('OrganizeController', () => {
   let root
@@ -23,6 +33,8 @@ describe('OrganizeController', () => {
   let newFolder
   let booksFolder
   let originalIsWin
+  let originalMetadataPath
+  let managers
 
   /** Every path below root with its content, to prove that nothing changed */
   function snapshot(dir = root) {
@@ -44,15 +56,18 @@ describe('OrganizeController', () => {
     }
   }
 
-  const toLibraryFile = (path) => ({ ino: '1', metadata: { path, filename: Path.basename(path), ext: Path.extname(path), relPath: Path.basename(path) } })
-
   /** Create a book on disk and in the database */
-  async function addBook({ path = `${newDir}/rip`, files = ['qs_final.m4b', 'cover.jpg'], isFile = false, title = 'Quicksilver', authors = ['Callie Hart'], series = [['Fae & Alchemy', '1']], libraryFiles, ...rest } = {}) {
+  async function addBook({ path = `${newDir}/rip`, files = ['qs_final.m4b', 'cover.jpg'], isFile = false, title = 'Quicksilver', authors = ['Callie Hart'], series = [['Fae & Alchemy', '1']], coverPath = null, ...rest } = {}) {
     if (isFile) writeFiles(Path.dirname(path), [Path.basename(path)])
     else writeFiles(path, files)
-    const filePaths = isFile ? [path] : files.map((file) => `${path}/${file}`)
+    const libraryFiles = (await buildLibraryFile(isFile ? Path.dirname(path) : path, isFile ? [Path.basename(path)] : files)).map((file) => file.toJSON())
+    const audioFiles = libraryFiles.filter((file) => file.fileType === 'audio').map((file, i) => ({ index: i + 1, ino: file.ino, metadata: { ...file.metadata }, duration: 10, mimeType: 'audio/mp4' }))
+    const ebook = libraryFiles.find((file) => file.fileType === 'ebook')
+    const ebookFile = ebook ? { ino: ebook.ino, ebookFormat: 'epub', metadata: { ...ebook.metadata } } : null
+    const stats = await getFileTimestampsWithIno(path)
+    const folder = path.startsWith(`${booksDir}/`) ? booksFolder : newFolder
 
-    const book = await Database.bookModel.create({ title, audioFiles: [], tags: [], narrators: [], genres: [], chapters: [] })
+    const book = await Database.bookModel.create({ title, audioFiles, ebookFile, coverPath, tags: [], narrators: [], genres: [], chapters: [] })
     for (const name of authors) {
       const [author] = await Database.authorModel.findOrCreate({ where: { name, libraryId: library.id } })
       await Database.bookAuthorModel.create({ bookId: book.id, authorId: author.id })
@@ -61,19 +76,38 @@ describe('OrganizeController', () => {
       const [seriesRow] = await Database.seriesModel.findOrCreate({ where: { name, libraryId: library.id } })
       await Database.bookSeriesModel.create({ bookId: book.id, seriesId: seriesRow.id, sequence })
     }
-    return Database.libraryItemModel.create({ path, relPath: Path.basename(path), isFile, libraryFiles: libraryFiles || filePaths.map(toLibraryFile), mediaId: book.id, mediaType: 'book', libraryId: library.id, libraryFolderId: newFolder.id, title, ...rest })
+    return Database.libraryItemModel.create({
+      path,
+      relPath: Path.posix.relative(folder.path, path),
+      isFile,
+      isMissing: false,
+      ino: stats.ino,
+      mtime: stats.mtimeMs,
+      ctime: stats.ctimeMs,
+      birthtime: stats.birthtimeMs,
+      libraryFiles,
+      mediaId: book.id,
+      mediaType: 'book',
+      libraryId: library.id,
+      libraryFolderId: folder.id,
+      title,
+      ...rest
+    })
   }
 
-  async function preview(id, body = { libraryFolderId: booksFolder.id }) {
-    const response = await globalThis.fetch(`http://127.0.0.1:${server.address().port}/tools/item/${id}/organize/preview`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  async function post(path, body) {
+    const response = await globalThis.fetch(`http://127.0.0.1:${server.address().port}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
     const text = await response.text()
     return { status: response.status, text, body: response.headers.get('content-type')?.includes('json') ? JSON.parse(text) : null }
   }
+  const preview = (id, body = { libraryFolderId: booksFolder.id }) => post(`/tools/item/${id}/organize/preview`, body)
+  const organize = (id, body = { libraryFolderId: booksFolder.id }) => post(`/tools/item/${id}/organize`, body)
 
   const errorCodes = (result) => result.body.errors.map((error) => error.code)
 
   beforeEach(async () => {
     originalIsWin = global.isWin
+    originalMetadataPath = global.MetadataPath
     global.isWin = process.platform === 'win32'
     global.ServerSettings = {}
     Database.sequelize = new Sequelize({ dialect: 'sqlite', storage: ':memory:', logging: false })
@@ -86,13 +120,20 @@ describe('OrganizeController', () => {
     booksDir = `${root}/audiobooks`
     fs.mkdirSync(newDir)
     fs.mkdirSync(booksDir)
+    global.MetadataPath = `${root}/metadata`
+    fs.mkdirSync(global.MetadataPath)
 
-    library = await Database.libraryModel.create({ name: 'Books', mediaType: 'book' })
+    library = await Database.libraryModel.create({ name: 'Books', mediaType: 'book', settings: Database.libraryModel.getDefaultLibrarySettingsForMediaType('book') })
     newFolder = await Database.libraryFolderModel.create({ path: newDir, libraryId: library.id })
     booksFolder = await Database.libraryFolderModel.create({ path: booksDir, libraryId: library.id })
 
     user = { username: 'admin', isAdminOrUp: true, checkCanAccessLibraryItem: () => true }
-    const apiRouter = new ApiRouter({ auth: new Auth(), apiCacheManager: new ApiCacheManager() })
+    managers = {
+      playbackSessionManager: { sessions: [] },
+      abMergeManager: { getPendingTaskByLibraryItemId: () => undefined },
+      audioMetadataManager: { getIsLibraryItemQueuedOrProcessing: () => false }
+    }
+    const apiRouter = new ApiRouter({ auth: new Auth(), apiCacheManager: new ApiCacheManager(), ...managers })
     const app = express()
     app.use(express.json())
     app.use((req, res, next) => {
@@ -109,7 +150,12 @@ describe('OrganizeController', () => {
     server.closeAllConnections()
     await new Promise((resolve) => server.close(resolve))
     global.isWin = originalIsWin
+    global.MetadataPath = originalMetadataPath
     sinon.restore()
+    // Otherwise the timer keeps the paths of this test ignored during the next one
+    clearTimeout(Watcher.removeFromIgnoreTimer)
+    Watcher.ignoreDirs = []
+    Watcher.pendingDirsToRemoveFromIgnore = []
     await Database.sequelize.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
@@ -301,6 +347,396 @@ describe('OrganizeController', () => {
       const item = await addBook()
       await addBook({ path: `${newDir}/rip/inner`, files: ['inner.m4b'], title: 'Inner' })
       expect(errorCodes(await preview(item.id))).to.deep.equal(conflict)
+    })
+  })
+  describe('organize', () => {
+    const relPath = 'Callie Hart/Fae & Alchemy/1 - Quicksilver'
+    const allFiles = ['qs_final.m4b', 'cover.jpg', 'metadata.json', 'book.epub', 'extras/map.pdf']
+
+    /** Names and content of all files, without folders, whose times change when a file is put back */
+    const fileSnapshot = () => snapshot().filter((entry) => entry[3] !== null)
+    const databaseSnapshot = async () => JSON.stringify([await Database.libraryItemModel.findAll({ raw: true, hooks: false }), await Database.bookModel.findAll({ raw: true, hooks: false }), await Database.mediaProgressModel.findAll({ raw: true, hooks: false })])
+    const journalFiles = () => (fs.existsSync(OrganizeManager.journalDir) ? fs.readdirSync(OrganizeManager.journalDir) : [])
+
+    async function scan() {
+      const libraryScan = new LibraryScan()
+      libraryScan.setData(await Database.libraryModel.findByIdWithFolders(library.id))
+      await LibraryScanner.scanLibrary(libraryScan, false)
+      const { resultsAdded, resultsUpdated, resultsMissing } = libraryScan
+      return { resultsAdded, resultsUpdated, resultsMissing }
+    }
+    const noChanges = { resultsAdded: 0, resultsUpdated: 0, resultsMissing: 0 }
+
+    /** Every path in the database exists and has the stored inode */
+    async function expectDatabaseMatchesDisk(id, newPath) {
+      const item = await Database.libraryItemModel.getExpandedById(id)
+      expect(item.path).to.equal(newPath)
+      expect(item.ino).to.equal(String(fs.statSync(newPath).ino))
+      const files = [...item.libraryFiles, ...item.media.audioFiles, ...(item.media.ebookFile ? [item.media.ebookFile] : [])]
+      for (const file of files) {
+        expect(file.metadata.path.startsWith(`${newPath}/`)).to.equal(true)
+        expect(`${newPath}/${file.metadata.relPath}`).to.equal(file.metadata.path)
+        expect(file.metadata.filename).to.equal(Path.basename(file.metadata.path))
+        expect(file.ino).to.equal(String(fs.statSync(file.metadata.path).ino))
+      }
+      return item
+    }
+
+    it('moves the files and keeps the item, its progress and its place in the library', async () => {
+      const item = await addBook({ files: allFiles, coverPath: `${newDir}/rip/cover.jpg` })
+      const testUser = await Database.userModel.create({ username: 'reader', type: 'user' })
+      const progress = await Database.mediaProgressModel.create({ userId: testUser.id, mediaItemId: item.mediaId, mediaItemType: 'book', currentTime: 5, duration: 10 })
+      const progressBefore = JSON.stringify(await Database.mediaProgressModel.findByPk(progress.id, { raw: true, hooks: false }))
+      expect(await scan()).to.deep.equal(noChanges)
+      const emitted = sinon.stub(SocketAuthority, 'libraryItemEmitter')
+
+      const result = await organize(item.id)
+      expect(result.body.errors).to.deep.equal([])
+      expect(result.status).to.equal(200)
+      expect(result.body.isMoved).to.equal(true)
+
+      const newPath = `${booksDir}/${relPath}`
+      expect(fs.readdirSync(newPath, { recursive: true }).sort()).to.deep.equal(['Quicksilver.m4b', 'book.epub', 'cover.jpg', 'extras', 'extras/map.pdf', 'metadata.json'])
+      expect(fs.readFileSync(`${newPath}/Quicksilver.m4b`, 'utf8')).to.equal(`content of ${newDir}/rip/qs_final.m4b`)
+      expect(fs.readdirSync(newDir)).to.deep.equal([])
+
+      const updated = await expectDatabaseMatchesDisk(item.id, newPath)
+      expect(updated.relPath).to.equal(relPath)
+      expect(updated.libraryFolderId).to.equal(booksFolder.id)
+      expect(updated.mediaId).to.equal(item.mediaId)
+      expect(updated.media.coverPath).to.equal(`${newPath}/cover.jpg`)
+      expect(updated.media.ebookFile.metadata.path).to.equal(`${newPath}/book.epub`)
+      expect(JSON.stringify(await Database.mediaProgressModel.findByPk(progress.id, { raw: true, hooks: false }))).to.equal(progressBefore)
+
+      expect(emitted.calledOnce).to.equal(true)
+      expect(emitted.firstCall.args[0]).to.equal('item_updated')
+      expect(emitted.firstCall.args[1].path).to.equal(newPath)
+      expect(journalFiles()).to.deep.equal([])
+
+      expect(await scan()).to.deep.equal(noChanges)
+      expect((await organize(item.id)).body).to.include({ isOrganized: true, isMoved: false })
+    })
+
+    it('turns a loose file into a folder and leaves its neighbours alone', async () => {
+      const item = await addBook({ path: `${newDir}/Loose.m4b`, isFile: true, title: 'Loose', authors: ['Sam'], series: [], coverPath: `${root}/metadata/items/x/cover.jpg` })
+      const other = await addBook({ path: `${newDir}/Other.m4b`, isFile: true, title: 'Other', authors: ['Sam'], series: [] })
+      expect(await scan()).to.deep.equal(noChanges)
+      expect((await organize(item.id)).status).to.equal(200)
+
+      const updated = await expectDatabaseMatchesDisk(item.id, `${booksDir}/Sam/Loose`)
+      expect(updated.isFile).to.equal(false)
+      expect(updated.media.coverPath).to.equal(`${root}/metadata/items/x/cover.jpg`)
+      expect(fs.readdirSync(newDir)).to.deep.equal(['Other.m4b'])
+      expect(await scan()).to.deep.equal(noChanges)
+      expect((await Database.libraryItemModel.findByPk(other.id)).path).to.equal(`${newDir}/Other.m4b`)
+    })
+
+    it('renames only the audio file when the folder is already right', async () => {
+      const item = await addBook({ path: `${booksDir}/${relPath}`, files: ['old.m4b', 'cover.jpg'] })
+      expect((await organize(item.id)).status).to.equal(200)
+      expect(fs.readdirSync(`${booksDir}/${relPath}`).sort()).to.deep.equal(['Quicksilver.m4b', 'cover.jpg'])
+      await expectDatabaseMatchesDisk(item.id, `${booksDir}/${relPath}`)
+      expect(await scan()).to.deep.equal(noChanges)
+    })
+
+    it('moves a book into a subfolder of its own folder', async () => {
+      const item = await addBook({ path: `${booksDir}/Callie Hart`, files: ['book.m4b', 'cover.jpg'], series: [] })
+      expect((await organize(item.id)).status).to.equal(200)
+      await expectDatabaseMatchesDisk(item.id, `${booksDir}/Callie Hart/Quicksilver`)
+      expect(fs.readdirSync(`${booksDir}/Callie Hart`)).to.deep.equal(['Quicksilver'])
+      expect(await scan()).to.deep.equal(noChanges)
+    })
+
+    it('removes empty parent folders but never a library folder or a folder in use', async () => {
+      const deep = await addBook({ path: `${newDir}/a/b/rip`, files: ['x.m4b'] })
+      await Database.libraryFolderModel.create({ path: `${newDir}/a`, libraryId: library.id })
+      expect((await organize(deep.id)).status).to.equal(200)
+      expect(fs.readdirSync(newDir)).to.deep.equal(['a'])
+      expect(fs.readdirSync(`${newDir}/a`)).to.deep.equal([])
+    })
+
+    it('moves files between disks by copying them, and keeps their times', async () => {
+      sinon.stub(OrganizeFiles.prototype, 'rename').rejects(Object.assign(new Error('cross-device'), { code: 'EXDEV' }))
+      const item = await addBook({ files: allFiles })
+      const old = new Date('2020-01-02T03:04:05Z')
+      fs.utimesSync(`${newDir}/rip/qs_final.m4b`, old, old)
+
+      expect((await organize(item.id)).status).to.equal(200)
+      const newPath = `${booksDir}/${relPath}`
+      expect(fs.readFileSync(`${newPath}/Quicksilver.m4b`, 'utf8')).to.equal(`content of ${newDir}/rip/qs_final.m4b`)
+      expect(fs.statSync(`${newPath}/Quicksilver.m4b`).mtimeMs).to.equal(old.valueOf())
+      expect(fs.readdirSync(newPath).filter((name) => name.endsWith('.tmp'))).to.deep.equal([])
+      expect(fs.readdirSync(newDir)).to.deep.equal([])
+      await expectDatabaseMatchesDisk(item.id, newPath)
+      expect(await scan()).to.deep.equal(noChanges)
+    })
+
+    it('refuses a copy that is not identical', async () => {
+      sinon.stub(OrganizeFiles.prototype, 'rename').rejects(Object.assign(new Error('cross-device'), { code: 'EXDEV' }))
+      const item = await addBook()
+      const before = [fileSnapshot(), await databaseSnapshot()]
+      sinon.stub(fsExtra, 'copyFile').callsFake(async (from, to) => fs.writeFileSync(to, fs.readFileSync(from, 'utf8').replace('content', 'c0ntent')))
+      expect((await organize(item.id)).status).to.equal(500)
+      expect([fileSnapshot(), await databaseSnapshot()]).to.deep.equal(before)
+      expect(fs.readdirSync(booksDir)).to.deep.equal([])
+    })
+
+    it('refuses an existing destination and overwrites nothing', async () => {
+      const item = await addBook()
+      writeFiles(`${booksDir}/${relPath}`, ['Quicksilver.m4b'])
+      const before = [snapshot(), await databaseSnapshot()]
+      const result = await organize(item.id)
+      expect(result.status).to.equal(409)
+      expect(result.body.isMoved).to.equal(false)
+      expect(errorCodes(result)).to.deep.equal([ORGANIZE_ERROR_CODE.destinationConflict])
+      expect([snapshot(), await databaseSnapshot()]).to.deep.equal(before)
+    })
+
+    it('does not overwrite a file that appears after the plan was made', async () => {
+      const item = await addBook()
+      const originalMove = OrganizeFiles.prototype.moveFile
+      sinon.stub(OrganizeFiles.prototype, 'moveFile').callsFake(function (index) {
+        if (index === 1) fs.writeFileSync(this.header.moves[1].to, 'from someone else')
+        return originalMove.call(this, index)
+      })
+      const before = [fileSnapshot(), await databaseSnapshot()]
+      expect((await organize(item.id)).status).to.equal(500)
+      expect(fs.readFileSync(`${booksDir}/${relPath}/Quicksilver.m4b`, 'utf8')).to.equal('from someone else')
+      fs.unlinkSync(`${booksDir}/${relPath}/Quicksilver.m4b`)
+      expect([fileSnapshot(), await databaseSnapshot()]).to.deep.equal(before)
+    })
+
+    it('cannot leave the library folder', async () => {
+      const item = await addBook({ title: '../../x/..:', authors: ['a/..'], series: [['../s', '../1']] })
+      expect((await organize(item.id)).status).to.equal(200)
+      const updated = await Database.libraryItemModel.findByPk(item.id)
+      expect(updated.path.startsWith(`${booksDir}/`)).to.equal(true)
+      expect(fs.existsSync(updated.path)).to.equal(true)
+      expect(fs.readdirSync(root).sort()).to.deep.equal(['audiobooks', 'metadata', 'new'])
+    })
+
+    it('requires an admin', async () => {
+      const item = await addBook()
+      user.isAdminOrUp = false
+      const before = snapshot()
+      expect((await organize(item.id)).status).to.equal(403)
+      expect(snapshot()).to.deep.equal(before)
+    })
+
+    it('refuses a book that is in use, and says so in the preview', async () => {
+      const item = await addBook()
+      const before = snapshot()
+      const expectBusy = async () => {
+        const result = await organize(item.id)
+        expect(result.status).to.equal(409)
+        expect(errorCodes(result)).to.deep.equal([ORGANIZE_ERROR_CODE.busy])
+        expect(errorCodes(await preview(item.id))).to.deep.equal([ORGANIZE_ERROR_CODE.busy])
+        expect(snapshot()).to.deep.equal(before)
+      }
+
+      managers.playbackSessionManager.sessions = [{ libraryItemId: item.id }]
+      await expectBusy()
+      managers.playbackSessionManager.sessions = [{ libraryItemId: 'another' }]
+
+      ShareManager.openSharePlaybackSessions = [{ libraryItemId: item.id }]
+      await expectBusy()
+      ShareManager.openSharePlaybackSessions = []
+
+      managers.abMergeManager.getPendingTaskByLibraryItemId = (id) => (id === item.id ? {} : undefined)
+      await expectBusy()
+      managers.abMergeManager.getPendingTaskByLibraryItemId = () => undefined
+
+      managers.audioMetadataManager.getIsLibraryItemQueuedOrProcessing = (id) => id === item.id
+      await expectBusy()
+      managers.audioMetadataManager.getIsLibraryItemQueuedOrProcessing = () => false
+
+      const feed = await Database.feedModel.create({ slug: 'x', entityType: 'collection', entityId: library.id })
+      await Database.feedEpisodeModel.create({ feedId: feed.id, title: 'e', filePath: `${newDir}/rip/qs_final.m4b` })
+      await expectBusy()
+      await feed.destroy()
+
+      expect((await organize(item.id)).status).to.equal(200)
+    })
+
+    it('refuses while the library is scanning, and blocks a scan while files move', async () => {
+      const item = await addBook()
+      LibraryScanner.librariesScanning = [library.id]
+      expect(errorCodes(await organize(item.id))).to.deep.equal([ORGANIZE_ERROR_CODE.busy])
+      LibraryScanner.librariesScanning = []
+
+      const originalRun = OrganizeFiles.prototype.run
+      let during
+      sinon.stub(OrganizeFiles.prototype, 'run').callsFake(async function () {
+        during = { isScanning: LibraryScanner.isLibraryScanning(library.id), isIgnored: [`${newDir}/rip/x`, `${booksDir}/${relPath}/x`].map((path) => Watcher.checkShouldIgnorePath(path)), second: errorCodes(await organize(item.id)) }
+        return originalRun.call(this)
+      })
+      expect((await organize(item.id)).status).to.equal(200)
+      expect(during).to.deep.equal({ isScanning: true, isIgnored: [true, true], second: [ORGANIZE_ERROR_CODE.busy] })
+      expect(LibraryScanner.librariesScanning).to.deep.equal([])
+      expect(OrganizeManager.isOrganizing).to.equal(false)
+    })
+
+    it('moves everything back when the book is edited while its files move', async () => {
+      const item = await addBook()
+      const originalRun = OrganizeFiles.prototype.run
+      sinon.stub(OrganizeFiles.prototype, 'run').callsFake(async function () {
+        await originalRun.call(this)
+        const book = await Database.bookModel.findByPk(item.mediaId)
+        book.title = 'Edited'
+        await book.save()
+      })
+      const before = fileSnapshot()
+      expect((await organize(item.id)).status).to.equal(500)
+      expect(fileSnapshot()).to.deep.equal(before)
+      expect((await Database.libraryItemModel.findByPk(item.id)).path).to.equal(`${newDir}/rip`)
+      expect((await Database.bookModel.findByPk(item.mediaId)).title).to.equal('Edited')
+    })
+
+    it('stops ignoring both paths afterwards', async () => {
+      const item = await addBook()
+      const realSetTimeout = global.setTimeout
+      const timers = []
+      sinon.stub(global, 'setTimeout').callsFake((callback, delay, ...args) => (delay === 5000 ? timers.push(callback) : realSetTimeout(callback, delay, ...args)))
+      await organize(item.id)
+      expect(Watcher.ignoreDirs).to.have.length(2)
+      // Each call replaces the timer, so only the last one fires
+      timers.pop()()
+      expect(Watcher.ignoreDirs).to.deep.equal([])
+      expect(Watcher.pendingDirsToRemoveFromIgnore).to.deep.equal([])
+    })
+
+    describe('failure at any step', () => {
+      const steps = ['open', 'mkdir', 'rename', 'copyFile', 'utimes', 'fsync', 'unlink', 'writeFile']
+
+      /**
+       * Fail the nth call that changes the disk, or the save of the item or the book.
+       * onFail runs at that moment and the function returns the number of calls that were made.
+       */
+      function failAt(n, onFail = () => {}) {
+        const counter = { calls: 0, isActive: true }
+        const wrap = (target, name) => {
+          const original = target[name]
+          sinon.stub(target, name).callsFake(function (...args) {
+            if (counter.isActive && ++counter.calls === n) {
+              onFail()
+              throw Object.assign(new Error(`Failure injected in ${name}`), { code: 'EIO' })
+            }
+            return original.apply(this, args)
+          })
+        }
+        steps.forEach((name) => wrap(fsExtra, name))
+        wrap(Database.libraryItemModel.prototype, 'save')
+        wrap(Database.bookModel.prototype, 'save')
+        return counter
+      }
+
+      const expectSameAsBefore = async (before) => {
+        expect(fileSnapshot()).to.deep.equal(before.files)
+        expect(await databaseSnapshot()).to.equal(before.database)
+        expect(fs.readdirSync(booksDir)).to.deep.equal([])
+      }
+
+      for (const mode of ['rename', 'copy']) {
+        const useCopy = () => mode === 'copy' && sinon.stub(OrganizeFiles.prototype, 'rename').rejects(Object.assign(new Error('cross-device'), { code: 'EXDEV' }))
+        const files = ['qs_final.m4b', 'cover.jpg']
+
+        it(`moves everything back or finishes (${mode})`, async function () {
+          this.timeout(30000)
+          let rolledBack = 0
+          let finished = 0
+          for (let n = 1; ; n++) {
+            const item = await addBook({ files, title: 'Quicksilver' })
+            const before = { files: fileSnapshot(), database: await databaseSnapshot() }
+            useCopy()
+            const counter = failAt(n, () => (counter.isActive = false))
+            const result = await organize(item.id)
+            counter.isActive = false
+            const { calls } = counter
+
+            if (result.status === 500) {
+              rolledBack++
+              await expectSameAsBefore(before)
+            } else {
+              finished++
+              expect(result.status, `step ${n}`).to.equal(200)
+              await expectDatabaseMatchesDisk(item.id, `${booksDir}/${relPath}`)
+            }
+            expect(LibraryScanner.librariesScanning).to.deep.equal([])
+
+            // Start over
+            sinon.restore()
+            ;['info', 'debug', 'warn', 'error'].forEach((level) => sinon.stub(Logger, level))
+            await Database.libraryItemModel.destroy({ where: {} })
+            await Database.bookModel.destroy({ where: {} })
+            ;[newDir, booksDir, OrganizeManager.journalDir].forEach((dir) => fs.rmSync(dir, { recursive: true, force: true }))
+            fs.mkdirSync(newDir)
+            fs.mkdirSync(booksDir)
+            if (calls < n) break
+          }
+          expect(rolledBack).to.be.greaterThan(10)
+          expect(finished).to.be.greaterThan(0)
+        })
+
+        it(`recovers after a crash (${mode})`, async function () {
+          this.timeout(30000)
+          let undone = 0
+          let completed = 0
+          for (let n = 1; ; n++) {
+            const item = await addBook({ files, title: 'Quicksilver' })
+            const before = { files: fileSnapshot(), database: await databaseSnapshot() }
+            useCopy()
+            // After a crash nothing else runs, so neither may the rollback or the cleanup
+            const crash = () => Promise.reject(new Error('Crashed'))
+            const counter = failAt(n, () => {
+              counter.isActive = false
+              counter.hasFailed = true
+              sinon.stub(OrganizeFiles.prototype, 'rollback').callsFake(crash)
+              sinon.stub(OrganizeFiles.prototype, 'finish').callsFake(crash)
+              sinon.stub(OrganizeFiles.prototype, 'close').callsFake(crash)
+            })
+            await organize(item.id)
+            sinon.restore()
+            ;['info', 'debug', 'warn', 'error'].forEach((level) => sinon.stub(Logger, level))
+
+            await OrganizeManager.recover()
+            expect(journalFiles(), `step ${n}`).to.deep.equal([])
+            const row = await Database.libraryItemModel.findByPk(item.id)
+            if (row.path === `${newDir}/rip`) {
+              undone++
+              await expectSameAsBefore(before)
+            } else {
+              completed++
+              await expectDatabaseMatchesDisk(item.id, `${booksDir}/${relPath}`)
+              expect(fs.readdirSync(newDir), `step ${n}`).to.deep.equal([])
+            }
+
+            await Database.libraryItemModel.destroy({ where: {} })
+            await Database.bookModel.destroy({ where: {} })
+            ;[newDir, booksDir].forEach((dir) => fs.rmSync(dir, { recursive: true, force: true }))
+            fs.mkdirSync(newDir)
+            fs.mkdirSync(booksDir)
+            if (!counter.hasFailed) break
+          }
+          expect(undone).to.be.greaterThan(10)
+          expect(completed).to.be.greaterThan(0)
+        })
+      }
+
+      it('keeps both files and the journal when they differ after a crash', async () => {
+        const item = await addBook()
+        const to = `${booksDir}/x/book.m4b`
+        writeFiles(`${booksDir}/x`, ['book.m4b'])
+        const from = `${newDir}/rip/qs_final.m4b`
+        fs.mkdirSync(OrganizeManager.journalDir)
+        const header = { libraryItemId: item.id, itemPath: `${newDir}/rip`, isFile: false, newPath: `${booksDir}/x`, folderPath: booksDir, moves: [{ from, to }] }
+        fs.writeFileSync(`${OrganizeManager.journalDir}/${item.id}.jsonl`, `${JSON.stringify(header)}\n{"dir":"${booksDir}/x"}\n{"move":0}\n{"mo`)
+
+        await OrganizeManager.recover()
+        expect(fs.existsSync(from)).to.equal(true)
+        expect(fs.existsSync(to)).to.equal(true)
+        expect(journalFiles()).to.have.length(1)
+        expect((await organize(item.id)).status).to.equal(500)
+      })
     })
   })
 })
