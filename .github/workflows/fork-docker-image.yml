@@ -1,0 +1,91 @@
+---
+name: Fork Docker Image
+
+# Builds this fork's image, checks that it can replace the official one, and pushes it to ghcr.io.
+# docker-build.yml is upstream's own workflow and only runs in the upstream repository.
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: &paths
+      - server/**
+      - index.js
+      - package.json
+      - package-lock.json
+      - tsconfig.server.json
+      - Dockerfile
+      - scripts/fetch-client-react-runtime.js
+      - .github/workflows/fork-docker-image.yml
+      - .github/scripts/test-fork-image.js
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: fork-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  image:
+    if: github.repository != 'audiobookshelf/audiobookshelf'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Read version
+        id: version
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+
+      # master: 3.0.1-organize.12 never changes, latest follows master. Pull request 4: pr-4
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=${{ steps.version.outputs.version }}-organize.${{ github.run_number }},enable={{is_default_branch}}
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=pr
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: abs-under-test
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Test that it can replace the official image
+        run: sudo node .github/scripts/test-fork-image.js abs-under-test "ghcr.io/advplyr/audiobookshelf:${{ steps.version.outputs.version }}"
+
+      # A pull request from another repository gets a read-only token
+      - name: Login to ghcr
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push the tested image
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            docker tag abs-under-test "$tag"
+            docker push "$tag"
+            echo "- \`$tag\`" >> "$GITHUB_STEP_SUMMARY"
+          done <<< "$TAGS"
