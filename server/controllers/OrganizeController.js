@@ -2,6 +2,7 @@ const { Response } = require('express')
 const Logger = require('../Logger')
 const Database = require('../Database')
 const OrganizeManager = require('../managers/OrganizeManager')
+const OrganizeBatchManager = require('../managers/OrganizeBatchManager')
 const OrganizeSettings = require('../objects/settings/OrganizeSettings')
 const { DEFAULT_TEMPLATE, TEMPLATE_FIELDS, ORGANIZE_ERROR_CODE, OrganizePlanError, renderTemplate } = require('../utils/organizePath')
 
@@ -15,6 +16,8 @@ const EXAMPLE_BOOKS = [
   { author: 'Callie Hart', authors: 'Callie Hart', series: 'Fae & Alchemy', series_number: '1', title: 'Quicksilver', subtitle: 'A Novel', narrator: 'Sam Sample', year: '2024', asin: 'B000000001' },
   { author: 'Jane Doe', authors: 'Jane Doe, John Roe', title: 'Alone', narrator: 'Mary Major', year: '2019', asin: 'B000000002' }
 ]
+
+const MAX_PREVIEW_BOOKS = 200
 
 /**
  * @param {string} template
@@ -91,6 +94,98 @@ class OrganizeController {
     await OrganizeSettings.setTemplate(template)
     Logger.info(`[OrganizeController] User "${req.user.username}" set the path template to "${template}"`)
     res.json({ template, defaultTemplate: DEFAULT_TEMPLATE, fields: TEMPLATE_FIELDS, examples, error: null })
+  }
+
+  /**
+   * Check the request for a whole library. Sends the response itself when something is wrong.
+   *
+   * @param {RequestWithUser} req
+   * @param {Response} res
+   * @returns {Promise<{ library: import('../models/Library'), libraryFolder: import('../models/LibraryFolder'), template: string } | null>}
+   */
+  async readBatchRequest(req, res) {
+    const refuse = (status, message) => {
+      Logger.error(`[OrganizeController] Organize library: ${message}`)
+      res.status(status).send(message)
+      return null
+    }
+    const { libraryId, libraryFolderId, template = await OrganizeSettings.getTemplate() } = req.body || {}
+    if (typeof template !== 'string') return refuse(400, 'Invalid template')
+    const { error } = describeTemplate(template)
+    if (error) return refuse(400, error)
+    const library = typeof libraryId === 'string' ? await Database.libraryModel.findByIdWithFolders(libraryId) : null
+    if (!library || !req.user.checkCanAccessLibrary(library.id)) return refuse(404, 'Library not found')
+    if (!library.isBook) return refuse(400, 'Not a book library')
+    const libraryFolder = library.libraryFolders.find((folder) => folder.id === libraryFolderId)
+    if (!libraryFolder) return refuse(400, 'Invalid library folder')
+    return { library, libraryFolder, template }
+  }
+
+  /**
+   * POST: /api/tools/organize/batch/preview
+   * Show where the books of a library would go, one page at a time. Changes nothing.
+   *
+   * @this {import('../routers/ApiRouter')}
+   *
+   * @param {RequestWithUser} req body: { libraryId: string, libraryFolderId: string, fromFolderId?: string, template?: string, offset?: number, limit?: number }
+   * @param {Response} res
+   */
+  async batchPreview(req, res) {
+    const options = await organizeController.readBatchRequest(req, res)
+    if (!options) return
+    const { library, libraryFolder, template } = options
+    const { fromFolderId = null, offset = 0, limit = MAX_PREVIEW_BOOKS } = req.body
+    if (fromFolderId && !library.libraryFolders.some((folder) => folder.id === fromFolderId)) return res.status(400).send('Invalid source folder')
+    if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1) return res.status(400).send('Invalid page')
+
+    const where = { libraryId: library.id, ...(fromFolderId ? { libraryFolderId: fromFolderId } : {}) }
+    res.json({ template, ...(await OrganizeBatchManager.preview(where, libraryFolder, template, this, { offset, limit: Math.min(limit, MAX_PREVIEW_BOOKS) })) })
+  }
+
+  /**
+   * POST: /api/tools/organize/batch
+   * Start moving books in the background, one at a time. A book is skipped when it would no longer go to `newPath`.
+   *
+   * @this {import('../routers/ApiRouter')}
+   *
+   * @param {RequestWithUser} req body: { libraryId: string, libraryFolderId: string, template: string, books: { libraryItemId: string, newPath: string }[] }
+   * @param {Response} res
+   */
+  async batchOrganize(req, res) {
+    const options = await organizeController.readBatchRequest(req, res)
+    if (!options) return
+    const { library, libraryFolder, template } = options
+    const { books } = req.body
+    if (!Array.isArray(books) || !books.length || !books.every((book) => typeof book?.libraryItemId === 'string' && book.newPath && typeof book.newPath === 'string')) return res.status(400).send('Invalid books')
+    const libraryItems = await Database.libraryItemModel.findAll({ attributes: ['id'], where: { libraryId: library.id, mediaType: 'book' }, raw: true, hooks: false })
+    const libraryItemIds = new Set(libraryItems.map((item) => item.id))
+    if (!books.every((book) => libraryItemIds.has(book.libraryItemId))) return res.status(400).send('Some books are not in this library')
+    if (OrganizeBatchManager.isRunning) return res.status(409).send('Books are already being organized')
+
+    OrganizeBatchManager.start(books, libraryFolder, template, this)
+    res.status(202).json(OrganizeBatchManager.status)
+  }
+
+  /**
+   * GET: /api/tools/organize/batch
+   *
+   * @param {RequestWithUser} req
+   * @param {Response} res
+   */
+  getBatch(req, res) {
+    res.json({ status: OrganizeBatchManager.status })
+  }
+
+  /**
+   * DELETE: /api/tools/organize/batch
+   * Stop after the book that is being moved now
+   *
+   * @param {RequestWithUser} req
+   * @param {Response} res
+   */
+  cancelBatch(req, res) {
+    OrganizeBatchManager.cancel()
+    res.json({ status: OrganizeBatchManager.status })
   }
 
   /**

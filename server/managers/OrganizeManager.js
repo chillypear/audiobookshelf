@@ -1,10 +1,10 @@
 const Path = require('path')
-const { Op } = require('sequelize')
 const Logger = require('../Logger')
 const Database = require('../Database')
 const fs = require('../libs/fsExtra')
 const { filePathToPOSIX, getFileTimestampsWithIno, isSameOrSubPath, isStrictSubPath, shouldIgnoreFile } = require('../utils/fileUtils')
 const { ORGANIZE_ERROR_CODE, planOrganize, pathKey } = require('../utils/organizePath')
+const OrganizePathIndex = require('../utils/organizePathIndex')
 const { OrganizeFiles, lstatOrNull, isSameInode } = require('../utils/organizeFiles')
 const LibraryScanner = require('../scanner/LibraryScanner')
 const ShareManager = require('./ShareManager')
@@ -63,9 +63,10 @@ class OrganizeManager {
    * @param {import('../models/LibraryItem').LibraryItemExpanded} libraryItem
    * @param {import('../models/LibraryFolder')} libraryFolder destination
    * @param {string} template
+   * @param {OrganizePathIndex} [pathIndex] saves time when planning many books
    * @returns {Promise<OrganizePlan>} must not be carried out when it has errors
    */
-  async buildPlan(libraryItem, libraryFolder, template) {
+  async buildPlan(libraryItem, libraryFolder, template, pathIndex = null) {
     const itemPath = filePathToPOSIX(libraryItem.path)
     const folderPath = filePathToPOSIX(libraryFolder.path)
 
@@ -78,7 +79,7 @@ class OrganizeManager {
     plan.warnings.push(...source.warnings)
 
     if (!plan.errors.length) {
-      plan.errors.push(...(await this.checkOtherItems(libraryItem.id, itemPath, plan.newPath)))
+      plan.errors.push(...this.checkOtherItems(libraryItem.id, itemPath, plan.newPath, pathIndex || (await this.getPathIndex())))
       plan.errors.push(...(await this.checkDestination(itemPath, folderPath, plan)))
     }
     if (plan.errors.length) {
@@ -127,29 +128,27 @@ class OrganizeManager {
   }
 
   /**
+   * @returns {Promise<OrganizePathIndex>} the paths of all library items
+   */
+  async getPathIndex() {
+    // The afterFind hook of LibraryItem can't handle raw rows, and isn't needed here
+    return new OrganizePathIndex(await Database.libraryItemModel.findAll({ attributes: ['id', 'path'], raw: true, hooks: false }))
+  }
+
+  /**
    * One book must never end up in the folder of another.
    *
    * @param {string} libraryItemId
    * @param {string} itemPath
    * @param {string} newPath
+   * @param {OrganizePathIndex} pathIndex
    */
-  async checkOtherItems(libraryItemId, itemPath, newPath) {
-    // Compared here instead of in SQL so that names with different case or accents encoding also match
-    // The afterFind hook of LibraryItem can't handle raw rows, and isn't needed here
-    const otherItems = await Database.libraryItemModel.findAll({ attributes: ['path', 'title'], where: { id: { [Op.ne]: libraryItemId } }, raw: true, hooks: false })
-    const itemKey = pathKey(itemPath)
-    const newKey = pathKey(newPath)
-
+  checkOtherItems(libraryItemId, itemPath, newPath, pathIndex) {
     const errors = []
-    for (const other of otherItems) {
-      if (!other.path) continue
-      const otherKey = pathKey(filePathToPOSIX(other.path))
-      if (isSameOrSubPath(newKey, otherKey) || isStrictSubPath(otherKey, newKey)) {
-        errors.push({ code: ORGANIZE_ERROR_CODE.destinationConflict, message: `The new location is used by another book: "${other.path}"` })
-      } else if (isStrictSubPath(itemKey, otherKey)) {
-        errors.push({ code: ORGANIZE_ERROR_CODE.sourceConflict, message: `The book's folder contains another book: "${other.path}"` })
-      }
-    }
+    const inTheWay = pathIndex.findOverlap(newPath, libraryItemId)
+    if (inTheWay) errors.push({ code: ORGANIZE_ERROR_CODE.destinationConflict, message: `The new location is used by another book: "${inTheWay.path}"` })
+    const inside = pathIndex.findBelow(itemPath, libraryItemId)
+    if (inside && inside !== inTheWay) errors.push({ code: ORGANIZE_ERROR_CODE.sourceConflict, message: `The book's folder contains another book: "${inside.path}"` })
     return errors
   }
 
@@ -223,6 +222,16 @@ class OrganizeManager {
   }
 
   /**
+   * @param {string} libraryId
+   * @returns {string | null} reason why no book of this library can be moved at this moment
+   */
+  getLockMessage(libraryId) {
+    if (this.isOrganizing) return 'Another book is being organized. Try again when it is done'
+    if (LibraryScanner.isLibraryScanning(libraryId) || LibraryScanner.scanningFilesChanged) return 'The library is being scanned. Try again when the scan is done'
+    return null
+  }
+
+  /**
    * Move the files of a book and update the database. The library item keeps its id.
    * Leaves files and database as they were when anything goes wrong.
    *
@@ -230,12 +239,13 @@ class OrganizeManager {
    * @param {import('../models/LibraryFolder')} libraryFolder destination
    * @param {string} template
    * @param {OrganizeContext} context
+   * @param {string} [expectedPath] refuse when the book would now go somewhere else, for example because it was edited
    * @returns {Promise<{ plan: OrganizePlan, isMoved: boolean }>} nothing was moved when the plan has errors
    */
-  async organize(libraryItemId, libraryFolder, template, context) {
+  async organize(libraryItemId, libraryFolder, template, context, expectedPath = null) {
     const { libraryId } = libraryFolder
-    if (this.isOrganizing || LibraryScanner.isLibraryScanning(libraryId) || LibraryScanner.scanningFilesChanged) {
-      const message = this.isOrganizing ? 'Another book is being organized. Try again when it is done' : 'The library is being scanned. Try again when the scan is done'
+    const message = this.getLockMessage(libraryId)
+    if (message) {
       return { plan: { currentPath: null, newPath: null, newRelPath: null, isOrganized: false, moves: [], warnings: [], errors: [{ code: ORGANIZE_ERROR_CODE.busy, message }] }, isMoved: false }
     }
 
@@ -250,6 +260,9 @@ class OrganizeManager {
 
       const plan = await this.buildPlan(libraryItem, libraryFolder, template)
       plan.errors.push(...(await this.getBusyErrors(libraryItem, context)))
+      if (expectedPath && plan.newPath && plan.newPath !== expectedPath) {
+        plan.errors.push({ code: ORGANIZE_ERROR_CODE.planChanged, message: `The book changed since the preview, and would now move to "${plan.newPath}"` })
+      }
       if (plan.errors.length || plan.isOrganized) return { plan, isMoved: false }
 
       for (const path of [plan.currentPath, plan.newPath]) {
@@ -298,12 +311,14 @@ class OrganizeManager {
       Logger.warn(`[OrganizeManager] The database was updated in spite of an error`, error)
     }
 
+    const plannedWarnings = plan.warnings.length
     try {
       plan.warnings.push(...(await files.finish(await this.getAllLibraryFolderPaths())))
     } catch (error) {
       Logger.error(`[OrganizeManager] Failed to clean up after organizing "${libraryItem.media.title}"`, error)
       plan.warnings.push(`The book was moved, but cleaning up failed: ${error.message}`)
     }
+    plan.moveWarnings = plan.warnings.slice(plannedWarnings)
 
     const updatedLibraryItem = await Database.libraryItemModel.getExpandedById(libraryItem.id)
     if (updatedLibraryItem) SocketAuthority.libraryItemEmitter('item_updated', updatedLibraryItem)

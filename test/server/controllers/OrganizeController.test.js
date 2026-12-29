@@ -19,6 +19,7 @@ const fsExtra = require('../../../server/libs/fsExtra')
 const LibraryScan = require('../../../server/scanner/LibraryScan')
 const LibraryScanner = require('../../../server/scanner/LibraryScanner')
 const OrganizeManager = require('../../../server/managers/OrganizeManager')
+const OrganizeBatchManager = require('../../../server/managers/OrganizeBatchManager')
 const ShareManager = require('../../../server/managers/ShareManager')
 const SocketAuthority = require('../../../server/SocketAuthority')
 const Watcher = require('../../../server/Watcher')
@@ -127,7 +128,7 @@ describe('OrganizeController', () => {
     newFolder = await Database.libraryFolderModel.create({ path: newDir, libraryId: library.id })
     booksFolder = await Database.libraryFolderModel.create({ path: booksDir, libraryId: library.id })
 
-    user = { username: 'admin', isAdminOrUp: true, checkCanAccessLibraryItem: () => true }
+    user = { username: 'admin', isAdminOrUp: true, checkCanAccessLibraryItem: () => true, checkCanAccessLibrary: () => true }
     managers = {
       playbackSessionManager: { sessions: [] },
       abMergeManager: { getPendingTaskByLibraryItemId: () => undefined },
@@ -247,6 +248,141 @@ describe('OrganizeController', () => {
       user.isAdminOrUp = false
       expect((await getSettings()).status).to.equal(403)
       expect((await save('{title}')).status).to.equal(403)
+    })
+  })
+
+  describe('whole library', () => {
+    const url = '/tools/organize/batch'
+    const request = (body = {}) => ({ libraryId: library.id, libraryFolderId: booksFolder.id, ...body })
+    const previewAll = (body) => post(`${url}/preview`, request(body))
+    const status = async () => (await post(url, undefined, 'GET')).body.status
+    const toBooks = (result) => result.body.books.filter((book) => book.newPath && !book.errors.length && !book.isOrganized).map(({ libraryItemId, newPath }) => ({ libraryItemId, newPath }))
+    async function organizeAll(books, body) {
+      const result = await post(url, request({ books, ...body }))
+      while (OrganizeBatchManager.isRunning) await new Promise((resolve) => setTimeout(resolve, 10))
+      return result
+    }
+
+    beforeEach(() => {
+      sinon.stub(SocketAuthority, 'emitter')
+      OrganizeBatchManager.status = null
+    })
+
+    it('previews every book without changing anything', async () => {
+      await addBook()
+      await addBook({ path: `${newDir}/noauthor`, title: 'No Author', authors: [] })
+      await addBook({ path: `${booksDir}/Sam/Done`, files: ['Done.m4b'], title: 'Done', authors: ['Sam'], series: [] })
+      await addBook({ path: `${newDir}/gone`, title: 'Gone', isMissing: true })
+      const filesBefore = snapshot()
+
+      const { body } = await previewAll()
+      expect(body.total).to.equal(4)
+      const byTitle = Object.fromEntries(body.books.map((book) => [book.title, book]))
+      expect(byTitle.Quicksilver.newPath).to.equal(`${booksDir}/Callie Hart/Fae & Alchemy/1 - Quicksilver`)
+      expect(byTitle.Done.isOrganized).to.equal(true)
+      expect(byTitle['No Author'].errors).to.have.length(1)
+      expect(byTitle.Gone.errors).to.have.length(1)
+      expect(snapshot()).to.deep.equal(filesBefore)
+    })
+
+    it('previews in pages, and only one folder when asked', async () => {
+      for (const n of [1, 2, 3]) await addBook({ path: `${newDir}/b${n}`, title: `Book ${n}`, series: [] })
+      await addBook({ path: `${booksDir}/b4`, title: 'Book 4', series: [] })
+      const titles = async (body) => (await previewAll(body)).body.books.map((book) => book.title)
+      expect(await titles({ offset: 0, limit: 3 })).to.deep.equal(['Book 4', 'Book 1', 'Book 2'])
+      expect(await titles({ offset: 3, limit: 3 })).to.deep.equal(['Book 3'])
+      expect(await titles({ fromFolderId: booksFolder.id })).to.deep.equal(['Book 4'])
+    })
+
+    it('moves every book and reports the ones it could not move', async () => {
+      const items = []
+      for (const n of [1, 2, 3]) items.push(await addBook({ path: `${newDir}/b${n}`, title: `Book ${n}`, series: [] }))
+      const books = toBooks(await previewAll())
+      // Edited after the preview, and taken after the preview
+      await Database.bookModel.update({ title: 'Renamed' }, { where: { id: items[1].mediaId } })
+      fs.mkdirSync(`${booksDir}/Callie Hart/Book 3`, { recursive: true })
+
+      expect((await organizeAll(books)).status).to.equal(202)
+      const { problems, ...rest } = await status()
+      expect(rest).to.deep.equal({ libraryId: library.id, isRunning: false, isCanceled: false, isStopped: false, total: 3, done: 3, moved: 1 })
+      expect(problems.map((problem) => problem.libraryItemId)).to.deep.equal([items[1].id, items[2].id])
+      expect(problems[0].message).to.include('changed since the preview')
+      expect(problems[1].message).to.include('already exists')
+      expect(fs.existsSync(`${booksDir}/Callie Hart/Book 1/Book 1.m4b`)).to.equal(true)
+      expect(fs.existsSync(`${newDir}/b2/qs_final.m4b`)).to.equal(true)
+      expect(fs.existsSync(`${newDir}/b3/qs_final.m4b`)).to.equal(true)
+    })
+
+    it('changes the layout of books that are already organized, and back', async () => {
+      for (const n of [1, 2]) await addBook({ path: `${booksDir}/Sam/Book ${n}`, files: [`Book ${n}.m4b`], title: `Book ${n}`, authors: ['Sam'], series: [['Saga', String(n)]] })
+      const layout = () =>
+        fs
+          .readdirSync(booksDir, { recursive: true })
+          .filter((name) => name.endsWith('.m4b'))
+          .sort()
+      const before = layout()
+      const withTemplate = async (template) => organizeAll(toBooks(await previewAll({ template })), { template })
+      await withTemplate('{author}/{series}/{title}')
+      expect(layout()).to.deep.equal(['Sam/Saga/Book 1/Book 1.m4b', 'Sam/Saga/Book 2/Book 2.m4b'])
+      await withTemplate('{author}/{title}')
+      expect(layout()).to.deep.equal(before)
+      expect(fs.readdirSync(`${booksDir}/Sam`).sort()).to.deep.equal(['Book 1', 'Book 2'])
+    })
+
+    it('never puts two books in one folder', async () => {
+      const first = await addBook({ path: `${newDir}/copy1` })
+      const second = await addBook({ path: `${newDir}/copy2` })
+      await organizeAll(toBooks(await previewAll()))
+      const result = await status()
+      expect(result.moved).to.equal(1)
+      expect(result.problems.map((problem) => problem.libraryItemId)).to.deep.equal([second.id])
+      expect((await Database.libraryItemModel.findByPk(first.id)).path).to.include(booksDir)
+    })
+
+    it('waits for a scan, and can be canceled', async () => {
+      await addBook()
+      const books = toBooks(await previewAll())
+      LibraryScanner.librariesScanning.push(library.id)
+      await post(url, request({ books }))
+      expect((await status()).isRunning).to.equal(true)
+      expect((await post(url, request({ books }))).status).to.equal(409)
+      await post(url, undefined, 'DELETE')
+      while (OrganizeBatchManager.isRunning) await new Promise((resolve) => setTimeout(resolve, 50))
+      LibraryScanner.librariesScanning = []
+      const result = await status()
+      expect([result.isCanceled, result.moved]).to.deep.equal([true, 0])
+      expect(fs.existsSync(`${newDir}/rip/qs_final.m4b`)).to.equal(true)
+    })
+
+    it('stops when books keep failing', async () => {
+      for (const n of [1, 2, 3, 4]) await addBook({ path: `${newDir}/b${n}`, title: `Book ${n}`, series: [] })
+      const books = toBooks(await previewAll())
+      const filesBefore = snapshot(newDir)
+      sinon.stub(OrganizeFiles.prototype, 'run').rejects(new Error('disk full'))
+      await organizeAll(books)
+      const result = await status()
+      expect([result.isStopped, result.done, result.moved]).to.deep.equal([true, 3, 0])
+      expect(snapshot(newDir)).to.deep.equal(filesBefore)
+    })
+
+    it('checks the request', async () => {
+      const item = await addBook()
+      const books = [{ libraryItemId: item.id, newPath: '/x' }]
+      expect((await previewAll({ libraryFolderId: 'x' })).status).to.equal(400)
+      expect((await previewAll({ libraryId: 'x' })).status).to.equal(404)
+      expect((await previewAll({ fromFolderId: 'x' })).status).to.equal(400)
+      expect((await previewAll({ template: '{author}' })).status).to.equal(400)
+      expect((await post(url, request({ books: [] }))).status).to.equal(400)
+      expect((await post(url, request({ books: [...books, { libraryItemId: 'x', newPath: '/x' }] }))).status).to.equal(400)
+      user.isAdminOrUp = false
+      for (const [path, method] of [
+        [`${url}/preview`, 'POST'],
+        [url, 'POST'],
+        [url, 'DELETE'],
+        [url, 'GET']
+      ])
+        expect((await post(path, method === 'GET' ? undefined : request({ books }), method)).status).to.equal(403)
+      expect(OrganizeBatchManager.status).to.equal(null)
     })
   })
 
