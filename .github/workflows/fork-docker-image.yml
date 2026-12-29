@@ -28,6 +28,11 @@ concurrency:
   group: fork-image-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# The web client that is built into the image. A commit, so that an image can always be rebuilt from the same source.
+env:
+  CLIENT_REPOSITORY: chillypear/audiobookshelf-client-react
+  CLIENT_COMMIT: 2992277f29681dac4dc8a15a28a882e325e7fd18
+
 jobs:
   image:
     if: github.repository != 'audiobookshelf/audiobookshelf'
@@ -40,6 +45,49 @@ jobs:
         id: version
         run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
 
+      - name: Check out web client
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CLIENT_REPOSITORY }}
+          ref: ${{ env.CLIENT_COMMIT }}
+          path: client-src
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: client-src/package.json
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: client-src/pnpm-lock.yaml
+
+      - name: Install web client dependencies
+        working-directory: client-src
+        run: pnpm install --frozen-lockfile
+
+      - name: Check web client
+        working-directory: client-src
+        run: |
+          pnpm check
+          pnpm test:spec "cypress/tests/components/widgets/audiobook-tools/*.cy.tsx"
+
+      # Does what the fetch-client stage of the Dockerfile does with a downloaded release, including the base path.
+      # The result takes the place of that stage, so the Dockerfile stays as it is upstream.
+      - name: Build web client
+        working-directory: client-src
+        run: |
+          pnpm build
+          pnpm assemble-runtime
+          mkdir -p "$RUNNER_TEMP/client/out"
+          mv dist/client-react "$RUNNER_TEMP/client/out/client-react"
+          cd "$RUNNER_TEMP/client/out/client-react"
+          ROUTER_BASE_PATH=/audiobookshelf node --input-type=module -e "
+            const m = await import('$PWD/scripts/rewriteBuildBasePath.mjs')
+            if (!m.rewriteBuildBasePath('$PWD/.next', m.getConfiguredBasePath())) throw new Error('Base path was not applied')"
+
       # master: 3.0.1-organize.12 never changes, latest follows master. Pull request 4: pr-4
       - name: Docker meta
         id: meta
@@ -51,6 +99,9 @@ jobs:
             type=raw,value=${{ steps.version.outputs.version }}-organize.${{ github.run_number }},enable={{is_default_branch}}
             type=raw,value=latest,enable={{is_default_branch}}
             type=ref,event=pr
+          labels: |
+            io.github.chillypear.client.source=https://github.com/${{ env.CLIENT_REPOSITORY }}
+            io.github.chillypear.client.revision=${{ env.CLIENT_COMMIT }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -59,6 +110,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          build-contexts: fetch-client=${{ runner.temp }}/client
           platforms: linux/amd64
           load: true
           tags: abs-under-test
