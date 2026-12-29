@@ -416,13 +416,13 @@ class FolderWatcher extends EventEmitter {
       this.pendingDirsToRemoveFromIgnore.push(path)
     }
 
+    // The timer is shared, so it has to handle every pending path. A call for another path restarts it
     clearTimeout(this.removeFromIgnoreTimer)
     this.removeFromIgnoreTimer = setTimeout(() => {
-      if (this.pendingDirsToRemoveFromIgnore.includes(path)) {
-        this.pendingDirsToRemoveFromIgnore = this.pendingDirsToRemoveFromIgnore.filter((p) => p !== path)
-        Logger.debug(`[Watcher] removeIgnoreDir: No longer ignoring directory "${path}"`)
-        this.ignoreDirs = this.ignoreDirs.filter((p) => p !== path)
-      }
+      const pathsToRemove = this.pendingDirsToRemoveFromIgnore
+      this.pendingDirsToRemoveFromIgnore = []
+      Logger.debug(`[Watcher] removeIgnoreDir: No longer ignoring "${pathsToRemove.join('", "')}"`)
+      this.ignoreDirs = this.ignoreDirs.filter((p) => !pathsToRemove.includes(p))
     }, 5000)
   }
 }

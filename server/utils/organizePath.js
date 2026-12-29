@@ -19,7 +19,9 @@ const ORGANIZE_ERROR_CODE = {
   notScannable: 'ORGANIZE_NOT_SCANNABLE',
   destinationConflict: 'ORGANIZE_DESTINATION_CONFLICT',
   sourceConflict: 'ORGANIZE_SOURCE_CONFLICT',
-  folderUnavailable: 'ORGANIZE_FOLDER_UNAVAILABLE'
+  folderUnavailable: 'ORGANIZE_FOLDER_UNAVAILABLE',
+  busy: 'ORGANIZE_BUSY',
+  failed: 'ORGANIZE_FAILED'
 }
 
 // Linux limits a name to 255 UTF-8 bytes. Windows and macOS allow at least that much.
