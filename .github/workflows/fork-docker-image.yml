@@ -31,7 +31,7 @@ concurrency:
 # The web client that is built into the image. A commit, so that an image can always be rebuilt from the same source.
 env:
   CLIENT_REPOSITORY: chillypear/audiobookshelf-client-react
-  CLIENT_COMMIT: ffa5eb945ce3aae8cd471708fc4e83431adc7614
+  CLIENT_COMMIT: bd9c3a427bd69c73d8e0250ea45a66d7f226df9a
 
 jobs:
   image:
