@@ -316,6 +316,7 @@ class ApiRouter {
     this.router.get('/tools/organize/batch', ToolsController.middleware.bind(this), OrganizeController.getBatch.bind(this))
     this.router.delete('/tools/organize/batch', ToolsController.middleware.bind(this), OrganizeController.cancelBatch.bind(this))
     this.router.post('/tools/item/:id/organize/preview', ToolsController.middleware.bind(this), OrganizeController.preview.bind(this))
+    this.router.post('/tools/item/:id/organize/queue', ToolsController.middleware.bind(this), OrganizeController.queue.bind(this))
     this.router.post('/tools/item/:id/organize', ToolsController.middleware.bind(this), OrganizeController.organize.bind(this))
 
     //
