@@ -21,6 +21,7 @@ const ORGANIZE_ERROR_CODE = {
   sourceConflict: 'ORGANIZE_SOURCE_CONFLICT',
   folderUnavailable: 'ORGANIZE_FOLDER_UNAVAILABLE',
   busy: 'ORGANIZE_BUSY',
+  planChanged: 'ORGANIZE_PLAN_CHANGED',
   failed: 'ORGANIZE_FAILED'
 }
 
@@ -38,7 +39,7 @@ const WINDOWS_RESERVED_PATTERN = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i
  *
  * @typedef {Record<string, string>} OrganizeFields
  *
- * @typedef {{ code: string, message: string }} OrganizeError
+ * @typedef {{ code: string, message: string, blockedBy?: string[] }} OrganizeError blockedBy has the ids of the library items at the new location
  *
  * @typedef {{ from: string, to: string }} OrganizeMove absolute POSIX paths
  *
@@ -49,6 +50,7 @@ const WINDOWS_RESERVED_PATTERN = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i
  * @property {boolean} isOrganized every file is already where it belongs
  * @property {OrganizeMove[]} moves only files whose path changes. Empty when the plan itself has errors
  * @property {string[]} warnings
+ * @property {string[]} [moveWarnings] the warnings that came up while moving
  * @property {OrganizeError[]} errors the book must not be organized when this is not empty
  */
 

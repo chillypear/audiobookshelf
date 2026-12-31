@@ -168,6 +168,9 @@ async function main() {
   // The token is from the official image, so apps stay signed in
   assert.deepEqual(await getResponses(library.id, ids), officialResponses)
   assert.equal(await scan(library.id), '0 Added | 0 Updated | 0 Missing')
+  // The official web client answers 404 here. This one checks the sign-in first.
+  const { status: clientStatus } = await request('POST', '/internal-api/items/none/organize/preview', {})
+  assert.equal(clientStatus, 401, 'The image does not have the web client with the organize tool')
   const destination = library.folders.find((folder) => folder.fullPath === '/audiobooks')
   for (const item of items) {
     const preview = await api('POST', `/api/tools/item/${item.id}/organize/preview`, { libraryFolderId: destination.id })
@@ -189,6 +192,9 @@ async function main() {
     assert.deepEqual([name, uid, gid], [name, UNRAID_UID, UNRAID_GID])
   }
   assert.equal(await scan(library.id), '0 Added | 0 Updated | 0 Missing')
+
+  // The official image must not mind that this setting is in its database
+  assert.deepEqual((await api('PATCH', '/api/tools/organize/settings', { template: '{author}/{title}' })).examples, ['Callie Hart/Quicksilver', 'Jane Doe/Alone'])
 
   console.log('Back to the official image')
   await start(officialImage)
