@@ -196,6 +196,15 @@ async function main() {
   // The official image must not mind that this setting is in its database
   assert.deepEqual((await api('PATCH', '/api/tools/organize/settings', { template: '{author}/{title}' })).examples, ['Callie Hart/Quicksilver', 'Jane Doe/Alone'])
 
+  // What the web client does after a match. The new layout moves the books again
+  await api('PATCH', '/api/tools/organize/settings', { organizeAfterMatch: true, destinations: { [library.id]: destination.id } })
+  const getOrganized = async () => (await api('GET', `/api/libraries/${library.id}/items?limit=0&filter=organize.${encodeURIComponent(Buffer.from('organized').toString('base64'))}`)).results.map((item) => item.id)
+  assert.deepEqual(await getOrganized(), [items.find((item) => item !== quicksilver).id])
+  await api('POST', `/api/tools/item/${quicksilver.id}/organize/queue`)
+  for (let i = 0; i < 90 && (await getOrganized()).length < 2; i++) await sleep(1000)
+  assert.equal((await getOrganized()).length, 2)
+  assert(fs.existsSync(`${root}/audiobooks/Callie Hart/Quicksilver/Quicksilver.m4b`))
+
   console.log('Back to the official image')
   await start(officialImage)
   assert.equal(await scan(library.id), '0 Added | 0 Updated | 0 Missing')

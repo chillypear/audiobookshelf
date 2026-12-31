@@ -3,6 +3,7 @@ const Logger = require('../Logger')
 const Database = require('../Database')
 const OrganizeManager = require('../managers/OrganizeManager')
 const OrganizeBatchManager = require('../managers/OrganizeBatchManager')
+const OrganizeQueueManager = require('../managers/OrganizeQueueManager')
 const OrganizeSettings = require('../objects/settings/OrganizeSettings')
 const { DEFAULT_TEMPLATE, TEMPLATE_FIELDS, ORGANIZE_ERROR_CODE, OrganizePlanError, renderTemplate } = require('../utils/organizePath')
 
@@ -74,26 +75,42 @@ class OrganizeController {
    * @param {Response} res
    */
   async getSettings(req, res) {
-    const template = await OrganizeSettings.getTemplate()
-    const candidate = typeof req.query.template === 'string' ? req.query.template : template
-    res.json({ template, defaultTemplate: DEFAULT_TEMPLATE, fields: TEMPLATE_FIELDS, ...describeTemplate(candidate) })
+    const settings = await OrganizeSettings.get()
+    const candidate = typeof req.query.template === 'string' ? req.query.template : settings.template
+    res.json({ ...settings, defaultTemplate: DEFAULT_TEMPLATE, fields: TEMPLATE_FIELDS, ...describeTemplate(candidate) })
   }
 
   /**
    * PATCH: /api/tools/organize/settings
    *
-   * @param {RequestWithUser} req body: { template: string }
+   * @param {RequestWithUser} req body: { template?: string, organizeAfterMatch?: boolean, destinations?: Record<string, string> } folder ids by library id
    * @param {Response} res
    */
   async updateSettings(req, res) {
-    const template = req.body?.template
-    if (typeof template !== 'string') return res.status(400).send('Invalid template')
-    const { examples, error } = describeTemplate(template)
-    if (error) return res.status(400).send(error)
+    const { template, organizeAfterMatch, destinations } = req.body || {}
+    const changes = {}
+    if (template !== undefined) {
+      if (typeof template !== 'string') return res.status(400).send('Invalid template')
+      const { error } = describeTemplate(template)
+      if (error) return res.status(400).send(error)
+      changes.template = template
+    }
+    if (organizeAfterMatch !== undefined) {
+      if (typeof organizeAfterMatch !== 'boolean') return res.status(400).send('Invalid value for organizeAfterMatch')
+      changes.organizeAfterMatch = organizeAfterMatch
+    }
+    if (destinations !== undefined) {
+      if (!destinations || typeof destinations !== 'object' || Array.isArray(destinations)) return res.status(400).send('Invalid destinations')
+      const libraryFolders = await Database.libraryFolderModel.findAll({ attributes: ['id', 'libraryId'] })
+      const isValid = Object.entries(destinations).every(([libraryId, folderId]) => libraryFolders.some((folder) => folder.id === folderId && folder.libraryId === libraryId))
+      if (!isValid) return res.status(400).send('Invalid library folder')
+      changes.destinations = destinations
+    }
+    if (!Object.keys(changes).length) return res.status(400).send('Nothing to update')
 
-    await OrganizeSettings.setTemplate(template)
-    Logger.info(`[OrganizeController] User "${req.user.username}" set the path template to "${template}"`)
-    res.json({ template, defaultTemplate: DEFAULT_TEMPLATE, fields: TEMPLATE_FIELDS, examples, error: null })
+    const settings = await OrganizeSettings.update(changes)
+    Logger.info(`[OrganizeController] User "${req.user.username}" updated the organize settings`, changes)
+    res.json({ ...settings, defaultTemplate: DEFAULT_TEMPLATE, fields: TEMPLATE_FIELDS, ...describeTemplate(settings.template) })
   }
 
   /**
@@ -233,6 +250,30 @@ class OrganizeController {
       Logger.error(`[OrganizeController] Failed to organize library item ${req.libraryItem.id}`, error)
       res.status(500).json({ ...response, isMoved: false, errors: [{ code: ORGANIZE_ERROR_CODE.failed, message: error.message }] })
     }
+  }
+
+  /**
+   * POST: /api/tools/item/:id/organize/queue
+   * Organize a book in the background, into the destination of its library in the settings. The task of the book says
+   * how it went.
+   *
+   * @this {import('../routers/ApiRouter')}
+   *
+   * @param {RequestWithLibraryItem} req
+   * @param {Response} res
+   */
+  async queue(req, res) {
+    const { libraryItem } = req
+    if (!libraryItem.isBook) return res.status(400).send('Invalid library item: not a book')
+    if (libraryItem.isMissing || libraryItem.isInvalid) return res.status(404).send('Audiobook not found')
+
+    const settings = await OrganizeSettings.get()
+    const libraryFolders = await Database.libraryFolderModel.findAll({ where: { libraryId: libraryItem.libraryId } })
+    const libraryFolder = OrganizeSettings.findDestination(settings, libraryFolders)
+    if (!libraryFolder) return res.status(400).send('Choose a destination folder for this library in Settings > Organize Files first')
+
+    OrganizeQueueManager.add(libraryItem, libraryFolder, settings.template, this)
+    res.sendStatus(202)
   }
 }
 const organizeController = new OrganizeController()

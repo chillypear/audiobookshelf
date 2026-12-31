@@ -20,8 +20,12 @@ const LibraryScan = require('../../../server/scanner/LibraryScan')
 const LibraryScanner = require('../../../server/scanner/LibraryScanner')
 const OrganizeManager = require('../../../server/managers/OrganizeManager')
 const OrganizeBatchManager = require('../../../server/managers/OrganizeBatchManager')
+const OrganizeQueueManager = require('../../../server/managers/OrganizeQueueManager')
 const ShareManager = require('../../../server/managers/ShareManager')
 const SocketAuthority = require('../../../server/SocketAuthority')
+const TaskManager = require('../../../server/managers/TaskManager')
+const libraryFilters = require('../../../server/utils/queries/libraryFilters')
+const organizeFilters = require('../../../server/utils/queries/organizeFilters')
 const Watcher = require('../../../server/Watcher')
 
 describe('OrganizeController', () => {
@@ -937,6 +941,234 @@ describe('OrganizeController', () => {
         expect(journalFiles()).to.have.length(1)
         expect((await organize(item.id)).status).to.equal(500)
       })
+    })
+  })
+
+  describe('after a match', () => {
+    const url = '/tools/organize/settings'
+    const queue = (id) => post(`/tools/item/${id}/organize/queue`, {})
+    const setDestination = () => post(url, { destinations: { [library.id]: booksFolder.id } }, 'PATCH')
+    const addLoose = (name, props = {}) => addBook({ path: `${newDir}/${name}.m4b`, isFile: true, title: name, authors: ['Sam'], series: [], ...props })
+    const setAlbum = async (item, tagAlbum) => {
+      const book = await Database.bookModel.findByPk(item.mediaId)
+      book.audioFiles = book.audioFiles.map((file) => ({ ...file, metaTags: { tagAlbum } }))
+      await book.save()
+    }
+    let finished
+    const waitForTasks = async (count) => {
+      for (let i = 0; i < 200 && finished.length < count; i++) await new Promise((resolve) => setTimeout(resolve, 10))
+      expect(finished).to.have.length(count)
+      return finished
+    }
+
+    beforeEach(() => {
+      finished = []
+      sinon.stub(TaskManager, 'taskFinished').callsFake((task) => finished.push(task))
+      sinon.stub(OrganizeQueueManager, 'retryMs').value(5)
+      sinon.stub(OrganizeQueueManager, 'quietMs').value(0)
+      sinon.stub(OrganizeQueueManager, 'maxQuietWaitMs').value(30)
+    })
+
+    it('is off until it is turned on, and other settings are kept', async () => {
+      expect((await post(url, undefined, 'GET')).body).to.include({ organizeAfterMatch: false })
+      await post(url, { template: '{author}/{title}' }, 'PATCH')
+      await setDestination()
+      const { body } = await post(url, { organizeAfterMatch: true }, 'PATCH')
+      expect(body).to.include({ organizeAfterMatch: true, template: '{author}/{title}' })
+      expect(body.destinations).to.deep.equal({ [library.id]: booksFolder.id })
+    })
+
+    it('refuses bad settings', async () => {
+      for (const body of [{}, { organizeAfterMatch: 'yes' }, { destinations: [] }, { destinations: { [library.id]: 'nope' } }, { destinations: { nope: booksFolder.id } }]) {
+        expect((await post(url, body, 'PATCH')).status).to.equal(400)
+      }
+    })
+
+    it('needs a destination when the library has several folders', async () => {
+      const item = await addBook()
+      const before = snapshot()
+      expect((await queue(item.id)).status).to.equal(400)
+      expect(snapshot()).to.deep.equal(before)
+    })
+
+    it('makes the folder of a loose file, and moves several books one after another', async () => {
+      await setDestination()
+      const items = [await addLoose('One'), await addLoose('Two'), await addBook()]
+      for (const item of items) expect((await queue(item.id)).status).to.equal(202)
+      const tasks = await waitForTasks(3)
+      expect(tasks.map((task) => task.isFailed)).to.deep.equal([false, false, false])
+      expect(fs.existsSync(`${booksDir}/Sam/One/One.m4b`)).to.equal(true)
+      expect(fs.existsSync(`${booksDir}/Sam/Two/Two.m4b`)).to.equal(true)
+      expect(fs.existsSync(`${booksDir}/Callie Hart/Fae & Alchemy/1 - Quicksilver/Quicksilver.m4b`)).to.equal(true)
+      const row = await Database.libraryItemModel.findByPk(items[0].id)
+      expect([row.isFile, row.libraryFolderId, row.path]).to.deep.equal([false, booksFolder.id, `${booksDir}/Sam/One`])
+    })
+
+    it('waits for a scan to finish', async () => {
+      await setDestination()
+      const item = await addLoose('One')
+      LibraryScanner.librariesScanning.push(library.id)
+      await queue(item.id)
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(finished).to.have.length(0)
+      LibraryScanner.librariesScanning = []
+      expect((await waitForTasks(1))[0].isFailed).to.equal(false)
+    })
+
+    /** Queue the book and expect that it is refused and nothing changes */
+    async function expectRefused(item, pattern) {
+      const before = snapshot()
+      expect((await queue(item.id)).status).to.equal(202)
+      const [task] = await waitForTasks(1)
+      expect(task.isFailed).to.equal(true)
+      expect(task.error).to.match(pattern)
+      expect(snapshot()).to.deep.equal(before)
+    }
+
+    it('leaves a book alone while its files are being written', async () => {
+      await setDestination()
+      OrganizeQueueManager.quietMs = 60000
+      await expectRefused(await addBook(), /still being written/)
+    })
+
+    it('leaves a book alone when a file is an unfinished download', async () => {
+      await setDestination()
+      const item = await addBook()
+      fs.writeFileSync(`${newDir}/rip/02.mp3.part`, 'x')
+      await expectRefused(item, /unfinished download/)
+    })
+
+    it('leaves a book alone when a file grew or was added since the scan', async () => {
+      await setDestination()
+      const item = await addBook()
+      fs.appendFileSync(`${newDir}/rip/qs_final.m4b`, 'more')
+      await expectRefused(item, /changed since it was scanned/)
+      fs.writeFileSync(`${newDir}/rip/02.m4b`, 'x')
+      finished = []
+      await expectRefused(item, /has not been scanned|changed since/)
+    })
+
+    it('leaves the loose parts of one book alone', async () => {
+      await setDestination()
+      const [one, two] = [await addLoose('Dune (Part 1 of 2)', { title: 'Dune' }), await addLoose('Dune (Part 2 of 2)', { title: 'x' })]
+      await expectRefused(one, /another part of the same book/)
+      const [three, four] = [await addLoose('a'), await addLoose('b')]
+      await setAlbum(three, 'Tides')
+      await setAlbum(four, 'tides ')
+      finished = []
+      await expectRefused(three, /another part of the same book/)
+      expect(two.id).to.be.a('string')
+    })
+
+    it('does not mistake loose books of one series for parts', async () => {
+      await setDestination()
+      const [one] = [await addLoose('Dune 1'), await addLoose('Dune 2')]
+      await queue(one.id)
+      expect((await waitForTasks(1))[0].isFailed).to.equal(false)
+    })
+
+    it('leaves a book alone when its folder is taken', async () => {
+      await setDestination()
+      writeFiles(`${booksDir}/Sam/One`, ['other.txt'])
+      await expectRefused(await addLoose('One'), /already exists/)
+    })
+
+    it('requires an admin', async () => {
+      const item = await addBook()
+      user.isAdminOrUp = false
+      expect((await queue(item.id)).status).to.equal(403)
+    })
+  })
+
+  describe('library filter', () => {
+    const titles = async (value, options = {}) => {
+      const filterBy = `organize.${encodeURIComponent(Buffer.from(value).toString('base64'))}`
+      const filterUser = { id: 'x', isAdminOrUp: true, canAccessExplicitContent: true, permissions: { accessAllTags: true, accessExplicitContent: true } }
+      const { libraryItems, count } = await libraryFilters.getFilteredLibraryItems(library.id, filterUser, { filterBy, sortBy: 'media.metadata.title', sortDesc: false, limit: 50, offset: 0, include: [], mediaType: 'book', ...options })
+      expect(count).to.equal(libraryItems.length)
+      return libraryItems.map((item) => item.media.title)
+    }
+
+    it('follows the files, the details and the layout', async () => {
+      await post('/tools/organize/settings', { destinations: { [library.id]: booksFolder.id } }, 'PATCH')
+      await addBook({ path: `${newDir}/Loose.m4b`, isFile: true, title: 'Loose', authors: ['Sam'], series: [] })
+      await addBook({ path: `${newDir}/Sam/Waiting`, files: ['Waiting.m4b'], title: 'Waiting', authors: ['Sam'], series: [] })
+      await addBook({ path: `${booksDir}/No Author`, files: ['a.m4b'], title: 'No Author', authors: [], series: [] })
+      const item = await addBook()
+      expect(await titles('organized')).to.deep.equal([])
+      expect(await titles('not-organized')).to.deep.equal(['Loose', 'No Author', 'Quicksilver', 'Waiting'])
+
+      await organize(item.id)
+      expect(await titles('organized')).to.deep.equal(['Quicksilver'])
+      expect(await titles('not-organized')).to.deep.equal(['Loose', 'No Author', 'Waiting'])
+      expect(await titles('not-organized', { collapseseries: true })).to.deep.equal(['Loose', 'No Author', 'Waiting'])
+
+      const series = await Database.bookSeriesModel.findOne({ where: { bookId: item.mediaId } })
+      await series.update({ sequence: '2' })
+      expect(await titles('organized')).to.deep.equal([])
+      await series.update({ sequence: '1' })
+      await post('/tools/organize/settings', { template: '{author}/{title}' }, 'PATCH')
+      expect(await titles('organized')).to.deep.equal([])
+    })
+
+    it('agrees with the preview when authors or series were linked at the same moment', async () => {
+      await post('/tools/organize/settings', { destinations: { [library.id]: booksFolder.id } }, 'PATCH')
+      const expected = []
+      // The ids are random, and decide the order in some queries
+      for (let i = 0; i < 12; i++) {
+        const title = `Tied ${String(i).padStart(2, '0')}`
+        const item = await addBook({
+          path: `${newDir}/${title}`,
+          files: ['a.m4b'],
+          title,
+          authors: [`Writer ${i}`, `Translator ${i}`],
+          series: [
+            [`One ${i}`, '1'],
+            [`Two ${i}`, '2']
+          ]
+        })
+        for (const table of ['bookAuthors', 'bookSeries']) {
+          await Database.sequelize.query(`UPDATE ${table} SET createdAt = '2026-01-01 00:00:00.000 +00:00' WHERE bookId = ?`, { replacements: [item.mediaId] })
+        }
+        await organize(item.id)
+        expect((await preview(item.id)).body.isOrganized).to.equal(true)
+        expected.push(title)
+      }
+      organizeFilters.cache.clear()
+      expect(await titles('organized')).to.deep.equal(expected)
+      expect(await titles('not-organized')).to.deep.equal([])
+    })
+
+    it('works it out once, and again after a change that matters', async () => {
+      const item = await addBook()
+      const find = sinon.spy(organizeFilters, 'findOrganizedBookIds')
+      await titles('organized')
+      await titles('not-organized')
+      expect(find.callCount).to.equal(1)
+
+      const changes = [() => Database.bookModel.update({ title: 'Other' }, { where: { id: item.mediaId } }), () => Database.authorModel.update({ name: 'Other' }, { where: { libraryId: library.id } }), () => Database.bookSeriesModel.destroy({ where: { bookId: item.mediaId } }), () => post('/tools/organize/settings', { template: '{title}' }, 'PATCH'), () => organize(item.id)]
+      for (const [index, change] of changes.entries()) {
+        await change()
+        await titles('organized')
+        expect(find.callCount).to.equal(index + 2)
+      }
+      expect(await titles('organized')).to.deep.equal(['Other'])
+    })
+
+    it('is not left with the old answer when it is asked during a transaction', async () => {
+      const item = await addBook({ path: `${newDir}/Sam/Waiting`, files: ['Waiting.m4b'], title: 'Waiting', authors: ['Sam'], series: [] })
+      expect(await titles('organized')).to.deep.equal(['Waiting'])
+      await Database.sequelize.transaction(async (transaction) => {
+        await Database.bookModel.update({ title: 'Other' }, { where: { id: item.mediaId }, transaction })
+        // As if another request asked now, and still saw the old rows
+        organizeFilters.cache.set(library.id, Promise.resolve([item.mediaId]))
+      })
+      expect(await titles('organized')).to.deep.equal([])
+    })
+
+    it('uses the folder that a book is in when no destination was chosen', async () => {
+      await addBook({ path: `${newDir}/Sam/Waiting`, files: ['Waiting.m4b'], title: 'Waiting', authors: ['Sam'], series: [] })
+      expect(await titles('organized')).to.deep.equal(['Waiting'])
     })
   })
 })

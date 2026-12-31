@@ -2,6 +2,7 @@ const Sequelize = require('sequelize')
 const Database = require('../../Database')
 const Logger = require('../../Logger')
 const authorFilters = require('./authorFilters')
+const organizeFilters = require('./organizeFilters')
 
 const ShareManager = require('../../managers/ShareManager')
 const { profile } = require('../profiler')
@@ -556,6 +557,11 @@ module.exports = {
     const userPermissionBookWhere = this.getUserPermissionBookWhereQuery(user)
     replacements = { ...replacements, ...userPermissionBookWhere.replacements }
     bookWhere.push(...userPermissionBookWhere.bookWhere)
+
+    if (filterGroup === 'organize') {
+      const organizedBookIds = await organizeFilters.getOrganizedBookIds(libraryId)
+      bookWhere.push({ id: { [filterValue === 'organized' ? Sequelize.Op.in : Sequelize.Op.notIn]: organizedBookIds } })
+    }
 
     // Handle collapsed series
     let collapseSeriesBookSeries = []
