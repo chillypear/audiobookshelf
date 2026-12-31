@@ -6,6 +6,13 @@ const { planOrganize } = require('../organizePath')
 /** They change while someone listens, and have nothing to do with where files are */
 const UNRELATED_MODELS = ['session', 'mediaProgress', 'playbackSession', 'device']
 
+/**
+ * A scan can link several authors or series to a book at the same moment. Their order then depends on the query.
+ *
+ * @param {{ createdAt: Date }[]} links sorted by createdAt
+ */
+const hasTie = (links) => links.some((link, i) => i > 0 && link.createdAt.valueOf() === links[i - 1].createdAt.valueOf())
+
 class OrganizeFilters {
   constructor() {
     /** @type {Map<string, Promise<string[]>>} by library id. Emptied by every change that can matter */
@@ -74,12 +81,21 @@ class OrganizeFilters {
       ]
     })
 
+    // Organizing uses the first author and series in the order of this query, so a tie has to end the same way here
+    const tiedMedia = new Map()
+    for (const book of books) {
+      if (!hasTie(book.bookAuthors) && !hasTie(book.bookSeries)) continue
+      const libraryItem = await Database.libraryItemModel.getExpandedById(book.libraryItem.id)
+      if (libraryItem) tiedMedia.set(book.id, libraryItem.media)
+    }
+
     return books
       .filter((book) => {
         const { libraryItem } = book
         const libraryFolder = destination || libraryFolders.find((folder) => folder.id === libraryItem.libraryFolderId)
         if (!libraryFolder) return false
         const { title, subtitle, publishedYear, asin, narrators } = book
+        const tied = tiedMedia.get(book.id)
         const { isOrganized } = planOrganize({
           book: {
             title,
@@ -87,8 +103,8 @@ class OrganizeFilters {
             publishedYear,
             asin,
             narrators,
-            authors: book.bookAuthors.map((bookAuthor) => bookAuthor.author),
-            series: book.bookSeries.map((bookSeries) => ({ name: bookSeries.series.name, bookSeries }))
+            authors: tied?.authors || book.bookAuthors.map((bookAuthor) => bookAuthor.author),
+            series: tied?.series || book.bookSeries.map((bookSeries) => ({ name: bookSeries.series.name, bookSeries }))
           },
           itemPath: filePathToPOSIX(libraryItem.path),
           isFile: false,

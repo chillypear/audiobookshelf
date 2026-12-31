@@ -1111,6 +1111,34 @@ describe('OrganizeController', () => {
       expect(await titles('organized')).to.deep.equal([])
     })
 
+    it('agrees with the preview when authors or series were linked at the same moment', async () => {
+      await post('/tools/organize/settings', { destinations: { [library.id]: booksFolder.id } }, 'PATCH')
+      const expected = []
+      // The ids are random, and decide the order in some queries
+      for (let i = 0; i < 12; i++) {
+        const title = `Tied ${String(i).padStart(2, '0')}`
+        const item = await addBook({
+          path: `${newDir}/${title}`,
+          files: ['a.m4b'],
+          title,
+          authors: [`Writer ${i}`, `Translator ${i}`],
+          series: [
+            [`One ${i}`, '1'],
+            [`Two ${i}`, '2']
+          ]
+        })
+        for (const table of ['bookAuthors', 'bookSeries']) {
+          await Database.sequelize.query(`UPDATE ${table} SET createdAt = '2026-01-01 00:00:00.000 +00:00' WHERE bookId = ?`, { replacements: [item.mediaId] })
+        }
+        await organize(item.id)
+        expect((await preview(item.id)).body.isOrganized).to.equal(true)
+        expected.push(title)
+      }
+      organizeFilters.cache.clear()
+      expect(await titles('organized')).to.deep.equal(expected)
+      expect(await titles('not-organized')).to.deep.equal([])
+    })
+
     it('works it out once, and again after a change that matters', async () => {
       const item = await addBook()
       const find = sinon.spy(organizeFilters, 'findOrganizedBookIds')
