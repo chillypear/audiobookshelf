@@ -110,6 +110,11 @@ async function getResponses(libraryId, itemIds) {
   return responses
 }
 
+/** Upstream removed this library setting after 3.0.1. Delete this function once the official image is newer. */
+function withoutRemovedSettings(responses) {
+  return JSON.parse(JSON.stringify(responses), (key, value) => (key === 'epubsAllowScriptedContent' ? undefined : value))
+}
+
 async function scan(libraryId) {
   const logDir = `${root}/metadata/logs/scans`
   const count = () => (fs.existsSync(logDir) ? fs.readdirSync(logDir).length : 0)
@@ -166,7 +171,7 @@ async function main() {
   console.log(`Fork image: ${forkImage}`)
   await start(forkImage)
   // The token is from the official image, so apps stay signed in
-  assert.deepEqual(await getResponses(library.id, ids), officialResponses)
+  assert.deepEqual(await getResponses(library.id, ids), withoutRemovedSettings(officialResponses))
   assert.equal(await scan(library.id), '0 Added | 0 Updated | 0 Missing')
   // The official web client answers 404 here. This one checks the sign-in first.
   const { status: clientStatus } = await request('POST', '/internal-api/items/none/organize/preview', {})
